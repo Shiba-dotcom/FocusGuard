@@ -1,0 +1,36 @@
+# Môi trường & cache Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Bí mật & xác thực
+.env
+.env.*
+kaggle.json
+credentials.json
+*token*
+*.secret
+
+# Dữ liệu media & file nén nặng
+*.zip
+*.tar.gz
+*.7z
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Jupyter, IDE & file tạm
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+*.log
+output.txt
+tmp/
+*.tmp
