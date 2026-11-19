@@ -1,37 +1,52 @@
 """
-Script kiểm thử Phase 1 cho module lõi src/core/feature_extractor.py.
+Script kiểm thử Phase 1 (Schema v2) cho module lõi src/core/feature_extractor.py.
 
 Hỗ trợ 3 chế độ:
-1. --mode synthetic (Mặc định): Không cần webcam hay mediapipe, tạo dữ liệu giả lập
-   để kiểm chứng logic toán học, tính độc lập FPS (15 FPS vs 30 FPS) và Calibration.
+1. --mode synthetic (Mặc định): Không cần webcam hay mediapipe, kiểm chứng đầy đủ:
+   - Hợp đồng Schema v2 (33 cột: 12 Metadata + 20 Features ML bất biến phiên quay + 1 Label)
+   - Độc lập FPS (15 FPS vs 30 FPS) trên cửa sổ 10.0 giây
+   - Hiệu chuẩn nhân tỷ lệ EAR (REF_EAR = 0.280) + lọc nháy mắt baseline (eye_blink < 0.30) + cột đối chứng thô
+   - Tính bất biến góc đặt camera của pitch_drop_max (median - min)
+   - Phân tách blink_rate [0.05s, 0.40s] và avg_closure_duration_sec [0.05s, 3.00s]
+   - Ánh xạ 3 lớp thuần UTA-RLDD (0 - Alert, 5 - Low Vigilant, 10 - Drowsy)
 2. --mode video --video <path>: Chạy MediaPipe Face Landmarker trên 1 video mẫu.
-3. --mode webcam: Chạy trực tiếp trên Webcam 10 giây để đo 18 đặc trưng & tốc độ xử lý.
+3. --mode webcam: Chạy trực tiếp trên Webcam trong 12 giây để đo 20 đặc trưng & FPS.
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 
-# Thêm thư mục gốc dự án vào sys.path để import được src.core.feature_extractor
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.core.feature_extractor import (
-    DEFAULT_FOCUSED_MEDIANS,
+    BASELINE_MAX_BLINK_SCORE,
+    CSV_COLUMNS,
+    DEFAULT_THRESHOLDS,
+    DEFAULT_WINDOW_SIZE_SEC,
+    EAR_BASE_CLIP_MAX,
+    EAR_BASE_CLIP_MIN,
     FEATURE_COLUMNS,
+    METADATA_COLUMNS,
+    REF_EAR,
+    SCHEMA_VERSION,
     FrameFeatures,
     UserBaseline,
     WindowFeatures,
     aggregate_window_features,
-    apply_frame_calibration,
+    apply_ear_calibration,
+    apply_session_pose_calibration,
+    compute_ear_scale,
     compute_euler_angles_from_matrix,
     extract_frame_features,
     map_target_label,
@@ -45,21 +60,26 @@ DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "face_landmarker.task"
 
 
 def _simulate_window(
-    fps: int,
-    duration_sec: float,
-    base_ear: float,
-    closed_intervals: List[tuple[float, float]],
-    yawn_intervals: List[tuple[float, float]] | None = None,
+    fps: int = 30,
+    duration_sec: float = DEFAULT_WINDOW_SIZE_SEC,
+    base_ear: float = 0.28,
+    closed_intervals: Optional[List[tuple[float, float]]] = None,
+    yawn_intervals: Optional[List[tuple[float, float]]] = None,
+    nod_intervals: Optional[List[tuple[float, float, float]]] = None,
+    base_pitch_deg: float = 0.0,
     yaw_deg: float = 0.0,
-    pitch_deg: float = 0.0,
+    roll_deg: float = 1.0,
     gaze_off_ratio: float = 0.0,
     brow_down: float = 0.05,
-    mouth_frown: float = 0.05,
+    brow_inner_up: float = 0.04,
+    mouth_frown: float = 0.03,
 ) -> List[FrameFeatures]:
-    """Tạo chuỗi FrameFeatures giả lập theo thời gian thực để test các kịch bản."""
+    """Tạo chuỗi FrameFeatures giả lập theo thời gian thực để kiểm thử các kịch bản."""
     n_frames = int(round(fps * duration_sec))
     timestamps = np.linspace(0.0, duration_sec, num=n_frames, endpoint=False)
+    closed_intervals = closed_intervals or []
     yawn_intervals = yawn_intervals or []
+    nod_intervals = nod_intervals or []
     frames: List[FrameFeatures] = []
 
     for i, t in enumerate(timestamps):
@@ -67,25 +87,32 @@ def _simulate_window(
         is_yawn = any(start <= t < end for start, end in yawn_intervals)
         is_gaze_off = (i / max(n_frames, 1)) < gaze_off_ratio
 
+        pitch_val = base_pitch_deg
+        for n_start, n_end, drop_deg in nod_intervals:
+            if n_start <= t < n_end:
+                pitch_val = base_pitch_deg - abs(drop_deg)
+                break
+
         ear = 0.14 if is_closed else base_ear
-        eye_blink = 0.80 if is_closed else 0.05
-        mar = 0.72 if is_yawn else 0.04
+        eye_blink = 0.82 if is_closed else 0.04
+        mar = 0.28 if is_yawn else 0.015
 
         frames.append(
             FrameFeatures(
                 timestamp_sec=float(t),
                 valid=True,
                 ear=ear,
+                ear_raw=ear,
                 mar=mar,
-                pitch=pitch_deg,
-                yaw=yaw_deg,
-                roll=1.5,
+                pitch=float(pitch_val),
+                yaw=float(yaw_deg),
+                roll=float(roll_deg),
                 gaze_x_dev=0.22 if is_gaze_off else 0.03,
                 gaze_y_dev=0.04,
-                is_gaze_off=is_gaze_off and (ear >= 0.21),
+                is_gaze_off=is_gaze_off and (ear >= DEFAULT_THRESHOLDS["ear_closed_threshold"]),
                 eye_blink_score=eye_blink,
                 brow_down=brow_down,
-                brow_inner_up=0.04,
+                brow_inner_up=brow_inner_up,
                 mouth_frown=mouth_frown,
             )
         )
@@ -93,126 +120,212 @@ def _simulate_window(
 
 
 def _print_window_table(title: str, win: WindowFeatures) -> None:
-    """In bảng 18 đặc trưng rõ ràng ra màn hình."""
+    """In bảng 20 đặc trưng ML + metadata thô rõ ràng ra màn hình."""
     print(f"\n--- {title} (valid_frame_ratio = {win.valid_frame_ratio:.2f}) ---")
     data = win.to_dict()
     for col in FEATURE_COLUMNS:
-        print(f"  {col:<24}: {data[col]:.4f}")
+        print(f"  {col:<26}: {data[col]:.4f}")
+    print(
+        f"  [Raw/Ablation] ear_base={win.ear_base:.4f}, "
+        f"ear_mean_raw={win.ear_mean_raw:.4f}, perclos_raw={win.perclos_raw:.4f}, "
+        f"pitch_mean_raw={win.pitch_mean_raw:.2f}"
+    )
 
 
 def run_synthetic_tests() -> None:
-    """Chạy bộ kiểm thử toán học hoàn chỉnh không cần webcam."""
-    print("=" * 70)
-    print("KIỂM THỬ PHASE 1: CORE FEATURE EXTRACTOR (SYNTHETIC SUITE)")
-    print("=" * 70)
+    """Chạy toàn bộ suite kiểm thử toán học Schema v2 không cần webcam."""
+    print("=" * 74)
+    print(f"KIỂM THỬ PHASE 1: CORE FEATURE EXTRACTOR (SCHEMA V{SCHEMA_VERSION})")
+    print("=" * 74)
 
     # ------------------------------------------------------------------
-    # TEST 1: Mô phỏng 3 trạng thái học tập (Focused / Bored / Drowsy)
+    # TEST 1: Hợp đồng Schema v2 & 3 trạng thái UTA-RLDD trên cửa sổ 10.0s
     # ------------------------------------------------------------------
+    assert len(METADATA_COLUMNS) == 12, f"Kỳ vọng 12 cột metadata, nhận {len(METADATA_COLUMNS)}"
+    assert len(FEATURE_COLUMNS) == 20, f"Kỳ vọng 20 đặc trưng ML, nhận {len(FEATURE_COLUMNS)}"
+    assert len(CSV_COLUMNS) == 33, f"Kỳ vọng 33 cột CSV, nhận {len(CSV_COLUMNS)}"
+    for forbidden in ("pitch_mean", "yaw_mean", "roll_mean", "pitch_abs_mean"):
+        assert forbidden not in FEATURE_COLUMNS, f"Không được đưa góc đầu tĩnh {forbidden} vào ML!"
+    assert DEFAULT_THRESHOLDS["mar_yawn_threshold"] == 0.20
+
     focused_frames = _simulate_window(
         fps=30,
-        duration_sec=5.0,
+        duration_sec=10.0,
         base_ear=0.29,
-        closed_intervals=[(1.0, 1.18)],  # 1 lần chớp mắt bình thường 0.18s
-        yaw_deg=1.0,
-        pitch_deg=-2.0,
+        closed_intervals=[(2.0, 2.15), (6.5, 6.65)],  # 2 lần chớp mắt nhanh 0.15s
+        base_pitch_deg=-3.0,
     )
-    bored_frames = _simulate_window(
+    low_vigilant_frames = _simulate_window(
         fps=30,
-        duration_sec=5.0,
-        base_ear=0.26,
-        closed_intervals=[(0.8, 0.96), (3.1, 3.26)],  # 2 lần chớp mắt
-        yaw_deg=24.0,       # Quay đầu nhìn đi chỗ khác
-        gaze_off_ratio=0.6, # Liếc mắt 60% thời gian
-        mouth_frown=0.38,   # Xị khóe miệng chán nản
+        duration_sec=10.0,
+        base_ear=0.245,
+        closed_intervals=[(1.5, 1.82), (4.5, 4.84), (7.8, 8.12)],  # Chớp mắt chậm ~0.32s
+        nod_intervals=[(5.0, 6.2, 6.0)],
+        base_pitch_deg=-3.0,
+        gaze_off_ratio=0.15,
+        brow_inner_up=0.22,
+        mouth_frown=0.12,
     )
     drowsy_frames = _simulate_window(
         fps=30,
-        duration_sec=5.0,
-        base_ear=0.25,
-        closed_intervals=[(0.5, 2.2), (3.0, 4.3)],  # Nhắm mắt kéo dài tổng 3.0s / 5s
-        yawn_intervals=[(2.3, 3.0)],                # Ngáp 0.7s
-        pitch_deg=-25.0,                            # Gục đầu xuống
+        duration_sec=10.0,
+        base_ear=0.23,
+        closed_intervals=[(0.8, 3.0), (5.5, 8.0)],   # 2 cơn nhắm mắt kéo dài (2.2s và 2.5s)
+        yawn_intervals=[(3.5, 4.7)],                 # Ngáp 1.2s với MAR=0.28 > 0.20
+        nod_intervals=[(6.0, 7.8, 18.0)],            # Gục đầu sâu 18 độ
+        base_pitch_deg=-3.0,
     )
 
-    w_focused = aggregate_window_features(focused_frames, window_size_sec=5.0)
-    w_bored = aggregate_window_features(bored_frames, window_size_sec=5.0)
-    w_drowsy = aggregate_window_features(drowsy_frames, window_size_sec=5.0)
+    w_focused = aggregate_window_features(focused_frames, window_size_sec=10.0)
+    w_low_vig = aggregate_window_features(low_vigilant_frames, window_size_sec=10.0)
+    w_drowsy = aggregate_window_features(drowsy_frames, window_size_sec=10.0)
 
-    _print_window_table("Trạng thái 0 - Focused", w_focused)
-    _print_window_table("Trạng thái 1 - Bored_Distracted", w_bored)
-    _print_window_table("Trạng thái 2 - Drowsy_Disengaged", w_drowsy)
+    _print_window_table("Lớp 0 - Focused / Alert (10s)", w_focused)
+    _print_window_table("Lớp 1 - Low_Vigilant / Early_Fatigue (10s)", w_low_vig)
+    _print_window_table("Lớp 2 - Drowsy_Disengaged (10s)", w_drowsy)
 
-    # Kiểm tra thứ tự vector và không có NaN/Inf
-    for name, w in [("Focused", w_focused), ("Bored", w_bored), ("Drowsy", w_drowsy)]:
+    for name, w in [("Focused", w_focused), ("Low_Vigilant", w_low_vig), ("Drowsy", w_drowsy)]:
         vec = w.to_vector()
-        assert vec.shape == (18,), f"{name}: vector phải có đúng 18 chiều!"
+        assert vec.shape == (20,), f"{name}: vector phải có đúng 20 chiều!"
         assert np.all(np.isfinite(vec)), f"{name}: phát hiện NaN hoặc Inf!"
 
-    assert w_drowsy.perclos > 0.50, f"Kỳ vọng PERCLOS cao khi buồn ngủ, thực tế: {w_drowsy.perclos}"
-    assert w_drowsy.yawn_ratio > 0.10, f"Kỳ vọng yawn_ratio > 0.10, thực tế: {w_drowsy.yawn_ratio}"
-    assert w_bored.gaze_off_center_ratio > 0.45, "Kỳ vọng gaze_off_center_ratio cao khi lơ đãng"
+    assert w_drowsy.perclos > 0.40, f"Kỳ vọng PERCLOS cao khi buồn ngủ, thực tế: {w_drowsy.perclos}"
+    assert w_drowsy.yawn_ratio > 0.10, f"Kỳ vọng yawn_ratio > 0.10 ở ngưỡng 0.20, thực tế: {w_drowsy.yawn_ratio}"
+    assert w_drowsy.mar_p90 > 0.20, f"Kỳ vọng mar_p90 > 0.20 khi ngáp, thực tế: {w_drowsy.mar_p90}"
+    assert w_low_vig.avg_closure_duration_sec > w_focused.avg_closure_duration_sec
+    assert w_drowsy.avg_closure_duration_sec > 2.0
 
     # ------------------------------------------------------------------
     # TEST 2: Chứng minh tính độc lập tốc độ khung hình (15 FPS vs 30 FPS)
     # ------------------------------------------------------------------
-    # Cùng 1 hành động: nhắm mắt kéo dài 1.5s (từ 0.5 -> 2.0s) + chớp mắt 2 lần (0.15s mỗi lần)
-    actions = [(0.5, 2.0), (2.8, 2.95), (3.8, 3.95)]
-    frames_15fps = _simulate_window(fps=15, duration_sec=5.0, base_ear=0.28, closed_intervals=actions)
-    frames_30fps = _simulate_window(fps=30, duration_sec=5.0, base_ear=0.28, closed_intervals=actions)
+    actions = [(1.0, 2.5), (4.5, 4.65), (7.2, 7.35)]
+    frames_15fps = _simulate_window(fps=15, duration_sec=10.0, base_ear=0.28, closed_intervals=actions)
+    frames_30fps = _simulate_window(fps=30, duration_sec=10.0, base_ear=0.28, closed_intervals=actions)
 
-    w_15 = aggregate_window_features(frames_15fps, window_size_sec=5.0)
-    w_30 = aggregate_window_features(frames_30fps, window_size_sec=5.0)
+    w_15 = aggregate_window_features(frames_15fps, window_size_sec=10.0)
+    w_30 = aggregate_window_features(frames_30fps, window_size_sec=10.0)
 
-    print("\n--- TEST 2: CHỨNG MINH FPS-AGNOSTIC (15 FPS vs 30 FPS) ---")
-    print(f"  15 FPS -> PERCLOS: {w_15.perclos:.4f}, blink_rate: {w_15.blink_rate:.2f}")
-    print(f"  30 FPS -> PERCLOS: {w_30.perclos:.4f}, blink_rate: {w_30.blink_rate:.2f}")
+    print("\n--- TEST 2: CHỨNG MINH FPS-AGNOSTIC (15 FPS vs 30 FPS trên 10.0s) ---")
+    print(f"  15 FPS -> PERCLOS: {w_15.perclos:.4f}, blink_rate: {w_15.blink_rate:.2f}, avg_closure: {w_15.avg_closure_duration_sec:.3f}s")
+    print(f"  30 FPS -> PERCLOS: {w_30.perclos:.4f}, blink_rate: {w_30.blink_rate:.2f}, avg_closure: {w_30.avg_closure_duration_sec:.3f}s")
 
-    assert abs(w_15.perclos - w_30.perclos) < 0.05, "PERCLOS lệch quá nhiều giữa 15 FPS và 30 FPS!"
-    assert abs(w_15.blink_rate - w_30.blink_rate) < 0.25, "blink_rate lệch quá nhiều giữa 15 FPS và 30 FPS!"
+    assert abs(w_15.perclos - w_30.perclos) < 0.04
+    assert abs(w_15.blink_rate - w_30.blink_rate) < 0.20
+    assert abs(w_15.avg_closure_duration_sec - w_30.avg_closure_duration_sec) < 0.08
 
     # ------------------------------------------------------------------
-    # TEST 3: Chứng minh Frame-level Calibration cho người mắt nhỏ bẩm sinh
+    # TEST 3: Hiệu chuẩn Nhân Tỷ lệ EAR + Lọc nháy mắt Baseline + Giữ góc đầu thô
     # ------------------------------------------------------------------
-    small_eye_calib_frames = _simulate_window(
-        fps=30, duration_sec=3.0, base_ear=0.19, closed_intervals=[], pitch_deg=5.0, yaw_deg=-4.0
+    # Tạo đoạn baseline 10s có xen 2 giây nhắm/chớp mắt (eye_blink = 0.85) để kiểm chứng lọc < 0.30
+    calib_frames = _simulate_window(
+        fps=30,
+        duration_sec=10.0,
+        base_ear=0.19,
+        closed_intervals=[(1.0, 1.4), (3.0, 4.5), (6.0, 6.5)],
+        base_pitch_deg=-12.0,
+        yaw_deg=7.5,
     )
-    user_base = UserBaseline.from_frames(small_eye_calib_frames)
+    user_base = UserBaseline.from_frames(calib_frames, max_blink_score=BASELINE_MAX_BLINK_SCORE)
     assert user_base is not None
+    assert abs(user_base.ear - 0.19) < 1e-6, f"Lọc nháy mắt thất bại: ear_base={user_base.ear}"
+
+    # Kiểm chứng chặn biên clip [0.12, 0.45]
+    assert math.isclose(compute_ear_scale(0.05), REF_EAR / EAR_BASE_CLIP_MIN, rel_tol=1e-6)
+    assert math.isclose(compute_ear_scale(0.80), REF_EAR / EAR_BASE_CLIP_MAX, rel_tol=1e-6)
 
     small_eye_live = _simulate_window(
-        fps=30, duration_sec=5.0, base_ear=0.19, closed_intervals=[(2.0, 2.15)], pitch_deg=5.0, yaw_deg=-4.0
+        fps=30,
+        duration_sec=10.0,
+        base_ear=0.19,
+        closed_intervals=[(4.0, 4.16)],  # 1 lần chớp mắt bình thường 0.16s
+        base_pitch_deg=-12.0,
+        yaw_deg=7.5,
     )
-    # Nếu KHÔNG hiệu chuẩn -> toàn bộ frame mở mắt EAR=0.19 < 0.21 bị tưởng nhầm là nhắm mắt!
-    w_uncalibrated = aggregate_window_features(small_eye_live, window_size_sec=5.0)
-    # Sau KHI hiệu chuẩn từng frame -> EAR mở mắt được đưa về ~0.284
-    calibrated_live = [
-        apply_frame_calibration(f, user_base, DEFAULT_FOCUSED_MEDIANS) for f in small_eye_live
-    ]
-    w_calibrated = aggregate_window_features(calibrated_live, window_size_sec=5.0)
+    calibrated_live = [apply_ear_calibration(f, user_base, ref_ear=REF_EAR) for f in small_eye_live]
+    w_cal = aggregate_window_features(calibrated_live, window_size_sec=10.0, ear_base=user_base.ear)
 
-    print("\n--- TEST 3: CHỨNG MINH FRAME-LEVEL CALIBRATION (NGƯỜI MẮT NHỎ EAR=0.19) ---")
-    print(f"  Chưa Calibration -> ear_mean: {w_uncalibrated.ear_mean:.4f}, PERCLOS (báo nhầm): {w_uncalibrated.perclos:.4f}")
-    print(f"  Đã Calibration   -> ear_mean: {w_calibrated.ear_mean:.4f}, PERCLOS (chuẩn xác): {w_calibrated.perclos:.4f}")
+    print("\n--- TEST 3: HIỆU CHUẨN NHÂN TỶ LỆ EAR (NGƯỜI MẮT NHỎ ear_base=0.19) ---")
+    print(f"  Raw Ablation -> ear_mean_raw: {w_cal.ear_mean_raw:.4f}, perclos_raw: {w_cal.perclos_raw:.4f}")
+    print(f"  Calibrated   -> ear_mean:     {w_cal.ear_mean:.4f}, perclos:     {w_cal.perclos:.4f}, ear_base: {w_cal.ear_base:.4f}")
 
-    assert w_uncalibrated.perclos > 0.90, "Kỳ vọng chưa calibration sẽ báo nhầm nhắm mắt."
-    assert w_calibrated.perclos < 0.10, "Kỳ vọng sau calibration PERCLOS trở về bình thường (< 0.10)."
+    assert w_cal.perclos_raw > 0.90, "Cột thô ear_mean_raw=0.19 phải phản ánh perclos_raw > 0.90"
+    assert abs(w_cal.ear_mean - REF_EAR) < 0.015, "EAR sau nhân tỷ lệ phải về quanh REF_EAR=0.280"
+    assert w_cal.perclos < 0.05, f"PERCLOS sau hiệu chuẩn phải < 0.05, thực tế {w_cal.perclos}"
+    # Đảm bảo apply_ear_calibration KHÔNG đụng tới góc đầu (chống Session Leakage)
+    assert math.isclose(w_cal.pitch_mean_raw, -12.0, abs_tol=1e-5)
+    assert math.isclose(w_cal.yaw_mean_raw, 7.5, abs_tol=1e-5)
+
+    # Kiểm chứng apply_session_pose_calibration CHỈ dùng cho App rule
+    pose_cal_frame = apply_session_pose_calibration(calibrated_live[0], user_base)
+    assert abs(pose_cal_frame.pitch) < 1e-5 and abs(pose_cal_frame.yaw) < 1e-5
+    assert math.isclose(pose_cal_frame.ear, calibrated_live[0].ear, rel_tol=1e-6)
 
     # ------------------------------------------------------------------
-    # TEST 4: Kiểm tra Ma trận xoay 4x4 -> góc Euler & Ánh xạ nhãn
+    # TEST 4: Tính bất biến góc đặt camera của pitch_drop_max
     # ------------------------------------------------------------------
-    identity_4x4 = np.eye(4, dtype=np.float64)
-    p, y, r = compute_euler_angles_from_matrix(identity_4x4)
-    assert abs(p) < 1e-5 and abs(y) < 1e-5 and abs(r) < 1e-5
+    nod_high_cam = _simulate_window(fps=30, duration_sec=10.0, base_pitch_deg=12.0, nod_intervals=[(4.0, 5.5, 18.0)])
+    nod_low_cam = _simulate_window(fps=30, duration_sec=10.0, base_pitch_deg=-15.0, nod_intervals=[(4.0, 5.5, 18.0)])
+    no_nod_tilt_up = _simulate_window(fps=30, duration_sec=10.0, base_pitch_deg=0.0, nod_intervals=[(4.0, 5.5, -12.0)])
+    # Ghi đè trực tiếp để mô phỏng ngửa đầu lên (+12 độ)
+    for idx in range(len(no_nod_tilt_up)):
+        if 4.0 <= no_nod_tilt_up[idx].timestamp_sec < 5.5:
+            no_nod_tilt_up[idx].pitch = 12.0
 
-    assert map_target_label("DAISEE", engagement=0, boredom=0) == 2
-    assert map_target_label("DAISEE", engagement=2, boredom=2) == 1
-    assert map_target_label("DAISEE", engagement=3, boredom=0) == 0
-    assert map_target_label("EXTERNAL_ALERT") == 0
-    assert map_target_label("EXTERNAL_DROWSY") == 2
-    assert map_target_label("EXTERNAL_LOW_VIGILANT") is None
+    w_high = aggregate_window_features(nod_high_cam, window_size_sec=10.0)
+    w_low = aggregate_window_features(nod_low_cam, window_size_sec=10.0)
+    w_up = aggregate_window_features(no_nod_tilt_up, window_size_sec=10.0)
 
-    print("\n[THÀNH CÔNG] Toàn bộ bài kiểm thử Phase 1 đều vượt qua 100%!")
+    print("\n--- TEST 4: BẤT BIẾN GÓC ĐẶT CAMERA CỦA pitch_drop_max ---")
+    print(f"  Camera cao (+12°) -> pitch_mean_raw={w_high.pitch_mean_raw:+.2f}°, pitch_drop_max={w_high.pitch_drop_max:.2f}°")
+    print(f"  Camera thấp (-15°)-> pitch_mean_raw={w_low.pitch_mean_raw:+.2f}°, pitch_drop_max={w_low.pitch_drop_max:.2f}°")
+    print(f"  Ngửa đầu lên (+12°)-> pitch_drop_max={w_up.pitch_drop_max:.2f}°")
+
+    assert abs(w_high.pitch_drop_max - 18.0) < 0.1
+    assert abs(w_low.pitch_drop_max - 18.0) < 0.1
+    assert abs(w_high.pitch_drop_max - w_low.pitch_drop_max) < 1e-6
+    assert abs(w_up.pitch_drop_max) < 1e-6
+
+    # ------------------------------------------------------------------
+    # TEST 5: avg_closure_duration_sec với cơn nhắm mắt > 0.4s và chặn trần 3.0s
+    # ------------------------------------------------------------------
+    prolonged_only = _simulate_window(fps=30, duration_sec=10.0, closed_intervals=[(2.0, 3.6)])  # 1.6s
+    w_prolonged = aggregate_window_features(prolonged_only, window_size_sec=10.0)
+    assert w_prolonged.blink_rate == 0.0, "Nhắm 1.6s > 0.40s không được tính vào blink_rate"
+    assert 1.50 <= w_prolonged.avg_closure_duration_sec <= 1.70, (
+        f"avg_closure_duration_sec phải ~1.60s thay vì 0.0, thực tế={w_prolonged.avg_closure_duration_sec}"
+    )
+
+    microsleep_capped = _simulate_window(
+        fps=30,
+        duration_sec=10.0,
+        closed_intervals=[(0.5, 5.5), (7.0, 10.0)],  # 5.0s (bị cap 3.0s) và 3.0s kéo dài tới hết cửa sổ
+    )
+    w_capped = aggregate_window_features(microsleep_capped, window_size_sec=10.0)
+    print("\n--- TEST 5: avg_closure_duration_sec (>0.4s & trần 3.0s) ---")
+    print(f"  Nhắm 1.6s -> blink_rate={w_prolonged.blink_rate:.2f}, avg_closure_duration_sec={w_prolonged.avg_closure_duration_sec:.3f}s")
+    print(f"  Nhắm 5.0s + 3.0s cuối cửa sổ -> avg_closure_duration_sec={w_capped.avg_closure_duration_sec:.3f}s")
+    assert 2.90 <= w_capped.avg_closure_duration_sec <= 3.00
+
+    # ------------------------------------------------------------------
+    # TEST 6: Ma trận xoay 4x4 & Ánh xạ 3 lớp thuần UTA-RLDD
+    # ------------------------------------------------------------------
+    p0, y0, r0 = compute_euler_angles_from_matrix(np.eye(4, dtype=np.float64))
+    assert abs(p0) < 1e-5 and abs(y0) < 1e-5 and abs(r0) < 1e-5
+
+    assert map_target_label("0") == 0
+    assert map_target_label(0) == 0
+    assert map_target_label("Alert") == 0
+    assert map_target_label("5") == 1
+    assert map_target_label(5) == 1
+    assert map_target_label("Low Vigilant") == 1
+    assert map_target_label("low_vigilant") == 1
+    assert map_target_label("10") == 2
+    assert map_target_label(10) == 2
+    assert map_target_label("Drowsy") == 2
+    assert map_target_label("unknown") is None
+    assert map_target_label(None) is None
+
+    print("\n[THÀNH CÔNG] Toàn bộ 6 nhóm kiểm thử Phase 1 (Schema v2) đều vượt qua 100%!")
 
 
 def _ensure_mediapipe_model(model_path: Path) -> Path:
@@ -226,7 +339,7 @@ def _ensure_mediapipe_model(model_path: Path) -> Path:
     return model_path
 
 
-def run_media_test(mode: str, video_path: str | None, model_path: Path, seconds: float) -> None:
+def run_media_test(mode: str, video_path: Optional[str], model_path: Path, seconds: float) -> None:
     """Chạy kiểm thử thực tế trên Video hoặc Webcam bằng OpenCV + MediaPipe."""
     try:
         import cv2
@@ -295,7 +408,7 @@ def run_media_test(mode: str, video_path: str | None, model_path: Path, seconds:
             if mode == "webcam":
                 status_text = f"EAR:{feat.ear:.2f} MAR:{feat.mar:.2f} Pitch:{feat.pitch:.1f} Yaw:{feat.yaw:.1f}"
                 cv2.putText(frame_bgr, status_text, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-                cv2.imshow("Phase 1 Extractor Test (Nhan Q de thoat)", frame_bgr)
+                cv2.imshow("Phase 1 Extractor V2 Test (Nhan Q de thoat)", frame_bgr)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
 
@@ -307,22 +420,21 @@ def run_media_test(mode: str, video_path: str | None, model_path: Path, seconds:
         print("Không đọc được khung hình nào.")
         return
 
-    # Lấy 5 giây cuối cùng để tổng hợp thử 1 cửa sổ
     latest_t = collected_frames[-1].timestamp_sec
-    window_slice = [f for f in collected_frames if f.timestamp_sec >= latest_t - 5.0]
-    win_feat = aggregate_window_features(window_slice, window_size_sec=5.0)
-    _print_window_table(f"KẾT QUẢ TỔNG HỢP 5 GIÂY ({mode.upper()})", win_feat)
+    window_slice = [f for f in collected_frames if f.timestamp_sec >= latest_t - DEFAULT_WINDOW_SIZE_SEC]
+    win_feat = aggregate_window_features(window_slice, window_size_sec=DEFAULT_WINDOW_SIZE_SEC)
+    _print_window_table(f"KẾT QUẢ TỔNG HỢP {DEFAULT_WINDOW_SIZE_SEC:.0f} GIÂY ({mode.upper()})", win_feat)
 
     avg_ms = float(np.mean(process_times_ms)) if process_times_ms else 0.0
     print(f"\nTốc độ xử lý trung bình: {avg_ms:.2f} ms/frame (~{1000.0 / max(avg_ms, 1e-3):.1f} FPS)")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Kiểm thử Phase 1 - Core Feature Extractor")
+    parser = argparse.ArgumentParser(description="Kiểm thử Phase 1 (Schema v2) - Core Feature Extractor")
     parser.add_argument("--mode", choices=["synthetic", "video", "webcam"], default="synthetic")
     parser.add_argument("--video", type=str, default=None, help="Đường dẫn file video khi dùng --mode video")
     parser.add_argument("--model", type=str, default=str(DEFAULT_MODEL_PATH), help="Đường dẫn face_landmarker.task")
-    parser.add_argument("--seconds", type=float, default=10.0, help="Thời gian chạy test webcam (giây)")
+    parser.add_argument("--seconds", type=float, default=12.0, help="Thời gian chạy test webcam (giây)")
     args = parser.parse_args()
 
     if args.mode == "synthetic":
@@ -335,4 +447,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

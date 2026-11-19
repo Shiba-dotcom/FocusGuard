@@ -1,91 +1,114 @@
 """
-Module lõi trích xuất 18 đặc trưng hành vi học tập từ MediaPipe Face Landmarker.
+Module lõi trích xuất 20 đặc trưng hành vi học tập (Schema v2) từ MediaPipe Face Landmarker.
 
-Đặc điểm thiết kế (Self-Contained):
-- Không import bất kỳ file nào khác trong dự án, chỉ dùng thư viện chuẩn + numpy/scipy/cv2/mediapipe.
+Đặc điểm thiết kế (Self-Contained - V2 Pure UTA-RLDD):
+- Không import bất kỳ file nào khác trong dự án, chỉ dùng thư viện chuẩn + numpy.
 - Có thể copy nguyên văn lên Kaggle/Colab (%%writefile feature_extractor.py) để đảm bảo
   logic trích xuất lúc huấn luyện (Cloud) và lúc chạy thật (Local) giống nhau 100%,
   triệt tiêu lỗi Train-Serve Skew.
-- Mọi chỉ số thời gian đều chuẩn hóa theo giây thực tế (FPS-agnostic).
+- Bất biến phiên quay (Session-Invariant): loại bỏ góc đầu tĩnh (pitch_mean, yaw_mean, roll_mean)
+  khỏi vector đặc trưng ML; chỉ hiệu chuẩn nhân tỷ lệ cho EAR về hằng số cố định REF_EAR = 0.280.
+- Mọi chỉ số thời gian đều chuẩn hóa theo giây thực tế (FPS-agnostic) trên cửa sổ 10.0 giây.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, replace
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+
+# Phiên bản Schema hợp đồng giữa Kaggle Extraction, Cloud Training và Local Inference
+SCHEMA_VERSION: str = "2.0.0"
 
 # Hằng số rất nhỏ để chống lỗi chia cho 0 (ZeroDivisionError)
 EPSILON: float = 1e-6
 
 # Khoảng thời gian tối đa tính cho 1 frame liên tiếp (0.25 giây).
-# Nếu camera mất dấu khuôn mặt quá lâu rồi thấy lại, ta chặn ngưỡng này
-# để không cộng nhầm khoảng thời gian mất dấu đó vào thời gian nhắm mắt/ngáp.
+# Chặn việc cộng dồn thời gian mất dấu khuôn mặt kéo dài vào thời gian nhắm mắt/ngáp.
 MAX_FRAME_DT_SEC: float = 0.25
 
+# Độ dài cửa sổ mặc định (10.0 giây để bắt đủ nhịp chớp mắt chậm & sụp mí của Low Vigilant)
+DEFAULT_WINDOW_SIZE_SEC: float = 10.0
+
+# Hằng số sinh lý tham chiếu cố định dùng cho hiệu chuẩn nhân tỷ lệ EAR (độc lập tập dữ liệu)
+REF_EAR: float = 0.280
+EAR_BASE_CLIP_MIN: float = 0.12
+EAR_BASE_CLIP_MAX: float = 0.45
+BASELINE_MAX_BLINK_SCORE: float = 0.30
+
 # ==============================================================================
-# 1. HỢP ĐỒNG CỘT DỮ LIỆU & NGƯỠNG MẶC ĐỊNH (INTERFACE CONTRACT)
+# 1. HỢP ĐỒNG CỘT DỮ LIỆU & NGƯỠNG MẶC ĐỊNH (INTERFACE CONTRACT - SCHEMA V2)
 # ==============================================================================
 
+# 12 cột Metadata & Đối chứng Ablation (KHÔNG đưa vào mô hình ML)
 METADATA_COLUMNS: List[str] = [
     "clip_id",
     "subject_id",
+    "fold_id",
     "source_dataset",
     "window_index",
     "valid_frame_ratio",
+    "ear_base",
+    "ear_mean_raw",
+    "perclos_raw",
+    "pitch_mean_raw",
+    "yaw_mean_raw",
+    "roll_mean_raw",
 ]
 
-# Thứ tự 18 đặc trưng CỐ ĐỊNH dùng chung giữa dataset_features.csv và Model Inference
+# Thứ tự 20 đặc trưng ML bất biến phiên quay (Schema v2) dùng chung giữa Train và Inference
 FEATURE_COLUMNS: List[str] = [
-    # Nhóm Mắt (5)
+    # Nhóm Mắt & Chớp/Nhắm mắt (8)
     "ear_mean",
     "ear_std",
     "ear_min",
+    "ear_p10",
     "perclos",
     "blink_rate",
-    # Nhóm Miệng (3)
+    "avg_closure_duration_sec",
+    "eye_blink_mean",
+    # Nhóm Miệng & Ngáp (4)
     "mar_mean",
     "mar_max",
+    "mar_p90",
     "yawn_ratio",
-    # Nhóm Tư thế đầu & Ánh nhìn (7)
-    "pitch_mean",
+    # Nhóm Động lực học Tư thế đầu & Ánh nhìn - Bất biến góc máy (5)
     "pitch_std",
-    "yaw_mean",
     "yaw_std",
-    "roll_mean",
     "roll_std",
+    "pitch_drop_max",
     "gaze_off_center_ratio",
-    # Nhóm Biểu cảm Blendshapes (3)
+    # Nhóm Biểu cảm Cơ mặt Blendshapes (3)
     "brow_down_mean",
     "brow_inner_up_mean",
     "mouth_frown_mean",
 ]
 
-# Tổng cộng 24 cột trong dataset_features.csv
-CSV_COLUMNS: List[str] = METADATA_COLUMNS + FEATURE_COLUMNS + ["label"]
+TARGET_COLUMN: str = "label"
+
+# Tổng cộng 33 cột trong dataset_features.csv (12 Metadata + 20 Features + 1 Label)
+CSV_COLUMNS: List[str] = METADATA_COLUMNS + FEATURE_COLUMNS + [TARGET_COLUMN]
 
 DEFAULT_THRESHOLDS: Dict[str, float] = {
-    "ear_closed_threshold": 0.21,           # EAR dưới mức này coi như mắt đang nhắm
+    "ear_closed_threshold": 0.21,           # EAR (sau hiệu chuẩn) dưới mức này coi như mắt đang nhắm
     "ear_open_hysteresis": 0.23,            # EAR phải vượt mức này mới tính là đã mở mắt lại
     "eye_blink_blendshape_threshold": 0.55, # Ngưỡng blendshape eyeBlink báo hiệu nhắm mắt
-    "eye_open_blendshape_hysteresis": 0.45, # Ngưỡng blendshape để xác nhận mở mắt lại
-    "blink_min_duration_sec": 0.05,         # Chớp mắt quá nhanh < 50ms là nhiễu
-    "blink_max_duration_sec": 0.40,         # Nhắm lâu > 400ms là ngủ gật (không tính chớp mắt)
-    "mar_yawn_threshold": 0.60,             # MAR trên mức này là đang há miệng ngáp
+    "eye_open_blendshape_hysteresis": 0.45, # Ngưỡng blendshape xác nhận đã mở mắt lại
+    "blink_min_duration_sec": 0.05,         # Đóng mắt quá nhanh < 50ms là nhiễu
+    "blink_max_duration_sec": 0.40,         # Nhắm <= 400ms được đếm là chớp mắt nhanh (blink_rate)
+    "closure_max_duration_sec": 3.00,       # Trần thời lượng nhắm mắt cho avg_closure_duration_sec
+    "mar_yawn_threshold": 0.20,             # Ngưỡng MAR viền môi trong (Inner Lip) phát hiện ngáp
     "gaze_x_dev_threshold": 0.15,           # Độ lệch đồng tử ngang cho phép
     "gaze_y_dev_threshold": 0.18,           # Độ lệch đồng tử dọc cho phép
+    "baseline_max_blink_score": 0.30,       # Chỉ lấy frame mắt mở (eye_blink < 0.30) tính ear_base
 }
 
-# Giá trị trung vị tham chiếu mặc định của người dùng tập trung (lớp 0 - Focused).
-# Khi huấn luyện xong Phase 3, giá trị thực từ tập Train sẽ được lưu vào feature_metadata.json.
-DEFAULT_FOCUSED_MEDIANS: Dict[str, float] = {
-    "ear": 0.284,
-    "pitch": 0.0,
-    "yaw": 0.0,
-    "roll": 0.0,
-    "mar": 0.042,
+CLASS_NAMES: Dict[int, str] = {
+    0: "0 - Focused_Alert",
+    1: "1 - Low_Vigilant",
+    2: "2 - Drowsy_Disengaged",
 }
 
 # ==============================================================================
@@ -106,7 +129,7 @@ INNER_LIP_VERTICAL_PAIRS: List[Tuple[int, int]] = [
     (311, 402), # Cặp dọc bên phải
 ]
 
-# Chỉ số tâm đồng tử (Iris landmarks - chỉ có ở bản 478 điểm của MediaPipe Face Landmarker)
+# Chỉ số tâm đồng tử (Iris landmarks - bản 478 điểm của MediaPipe Face Landmarker)
 LEFT_IRIS_CENTER: int = 468
 RIGHT_IRIS_CENTER: int = 473
 
@@ -128,6 +151,7 @@ class FrameFeatures:
     timestamp_sec: float
     valid: bool
     ear: float = 0.0
+    ear_raw: Optional[float] = None
     mar: float = 0.0
     pitch: float = 0.0
     yaw: float = 0.0
@@ -143,56 +167,85 @@ class FrameFeatures:
 
 @dataclass
 class UserBaseline:
-    """Lưu mốc cơ sở cá nhân (EAR, góc cúi/ngửa, góc xoay) thu thập lúc Calibration 3 giây."""
+    """
+    Mốc cơ sở cá nhân thu thập lúc tỉnh táo (đoạn 5s-35s video 0 khi extract, hoặc 3s đầu phím 'C').
+    - ear: dùng để hiệu chuẩn nhân tỷ lệ xuyên phiên cho mô hình ML.
+    - pitch, yaw, roll: CHỈ dùng cho tầng Rule hình học cùng phiên ngồi trên Webcam App.
+    """
 
     ear: float
-    pitch: float
-    yaw: float
+    pitch: float = 0.0
+    yaw: float = 0.0
+    roll: float = 0.0
+    n_frames_used: int = 0
 
     @classmethod
-    def from_frames(cls, frames: Sequence[FrameFeatures]) -> Optional["UserBaseline"]:
-        """Tính trung vị (median) từ các frame hợp lệ để chống nhiễu chớp mắt thoáng qua."""
+    def from_frames(
+        cls,
+        frames: Sequence[FrameFeatures],
+        max_blink_score: float = BASELINE_MAX_BLINK_SCORE,
+    ) -> Optional["UserBaseline"]:
+        """
+        Tính trung vị (median) cho UserBaseline.
+        Khi tính ear_base, chỉ giữ các frame hợp lệ không đang chớp mắt (eye_blink_score < 0.30).
+        """
         valid_frames = [f for f in frames if f.valid]
         if not valid_frames:
             return None
 
+        open_frames = [f for f in valid_frames if f.eye_blink_score < max_blink_score]
+        ear_source = open_frames if open_frames else valid_frames
+        raw_ears = [f.ear_raw if f.ear_raw is not None else f.ear for f in ear_source]
+
         return cls(
-            ear=float(np.median([f.ear for f in valid_frames])),
+            ear=float(np.median(raw_ears)),
             pitch=float(np.median([f.pitch for f in valid_frames])),
             yaw=float(np.median([f.yaw for f in valid_frames])),
+            roll=float(np.median([f.roll for f in valid_frames])),
+            n_frames_used=len(ear_source),
         )
 
 
 @dataclass
 class WindowFeatures:
-    """Kết quả tổng hợp 18 đặc trưng + tỉ lệ khung hình hợp lệ cho 1 cửa sổ 5 giây."""
+    """Kết quả tổng hợp 20 đặc trưng ML + metadata chất lượng & đối chứng thô cho 1 cửa sổ 10 giây."""
 
     valid_frame_ratio: float
+    # 20 đặc trưng ML (FEATURE_COLUMNS)
     ear_mean: float = 0.0
     ear_std: float = 0.0
     ear_min: float = 0.0
+    ear_p10: float = 0.0
     perclos: float = 0.0
     blink_rate: float = 0.0
+    avg_closure_duration_sec: float = 0.0
+    eye_blink_mean: float = 0.0
     mar_mean: float = 0.0
     mar_max: float = 0.0
+    mar_p90: float = 0.0
     yawn_ratio: float = 0.0
-    pitch_mean: float = 0.0
     pitch_std: float = 0.0
-    yaw_mean: float = 0.0
     yaw_std: float = 0.0
-    roll_mean: float = 0.0
     roll_std: float = 0.0
+    pitch_drop_max: float = 0.0
     gaze_off_center_ratio: float = 0.0
     brow_down_mean: float = 0.0
     brow_inner_up_mean: float = 0.0
     mouth_frown_mean: float = 0.0
+    # 6 cột đối chứng Ablation & Kiểm toán Session (METADATA_COLUMNS)
+    ear_base: float = REF_EAR
+    ear_mean_raw: float = 0.0
+    perclos_raw: float = 0.0
+    pitch_mean_raw: float = 0.0
+    yaw_mean_raw: float = 0.0
+    roll_mean_raw: float = 0.0
 
     def to_dict(self) -> Dict[str, float]:
-        """Chuyển đổi sang dictionary theo đúng tên chuẩn."""
+        """Chuyển đổi toàn bộ các trường sang dictionary."""
         return asdict(self)
 
     def to_vector(self) -> np.ndarray:
-        """Trả về vector numpy 18 phần tử đúng thứ tự FEATURE_COLUMNS để đưa vào Model."""
+        """Trả về vector numpy 20 phần tử đúng thứ tự FEATURE_COLUMNS để đưa vào Model ML."""
         data = self.to_dict()
         vec = np.array([data[col] for col in FEATURE_COLUMNS], dtype=np.float32)
         return np.nan_to_num(vec, nan=0.0, posinf=0.0, neginf=0.0)
@@ -224,7 +277,7 @@ def compute_ear(landmarks_xy: np.ndarray) -> float:
 
 
 def compute_mar(landmarks_xy: np.ndarray) -> float:
-    """Tính MAR (độ mở miệng) từ 8 điểm viền môi trong."""
+    """Tính MAR (độ mở miệng) từ 8 điểm viền môi trong (ngáp > 0.20)."""
     left_corner = landmarks_xy[INNER_LIP_CORNERS[0]]
     right_corner = landmarks_xy[INNER_LIP_CORNERS[1]]
     mouth_width = _euclid_2d(left_corner, right_corner)
@@ -257,25 +310,21 @@ def compute_gaze_deviation(
     """
     cfg = thresholds or DEFAULT_THRESHOLDS
 
-    # Nếu không có đủ 478 điểm (một số model cũ chỉ có 468 điểm) thì trả về mặc định nhìn thẳng
     if landmarks_xy.shape[0] <= RIGHT_IRIS_CENTER:
         return 0.0, 0.0, False
 
     iris_l = landmarks_xy[LEFT_IRIS_CENTER]
     iris_r = landmarks_xy[RIGHT_IRIS_CENTER]
 
-    # Tỉ lệ theo trục ngang (0 = khóe ngoài, 0.5 = chính giữa, 1 = khóe trong)
     rx_l = _project_point_ratio(iris_l, landmarks_xy[LEFT_EYE_HORIZ[0]], landmarks_xy[LEFT_EYE_HORIZ[1]])
     rx_r = _project_point_ratio(iris_r, landmarks_xy[RIGHT_EYE_HORIZ[0]], landmarks_xy[RIGHT_EYE_HORIZ[1]])
 
-    # Tỉ lệ theo trục dọc (0 = mí trên, 0.5 = chính giữa, 1 = mí dưới)
     ry_l = _project_point_ratio(iris_l, landmarks_xy[LEFT_EYE_VERT[0]], landmarks_xy[LEFT_EYE_VERT[1]])
     ry_r = _project_point_ratio(iris_r, landmarks_xy[RIGHT_EYE_VERT[0]], landmarks_xy[RIGHT_EYE_VERT[1]])
 
     delta_gx = abs(((rx_l + rx_r) / 2.0) - 0.5)
     delta_gy = abs(((ry_l + ry_r) / 2.0) - 0.5)
 
-    # Chỉ bắt lỗi liếc mắt khi mắt đang mở (khi nhắm mắt vị trí đồng tử bị nhiễu)
     is_eye_open = ear_value >= cfg["ear_closed_threshold"]
     is_off = bool(
         is_eye_open
@@ -287,15 +336,15 @@ def compute_gaze_deviation(
 def compute_euler_angles_from_matrix(transformation_matrix: np.ndarray) -> Tuple[float, float, float]:
     """
     Chuyển đổi ma trận biến đổi 4x4 của MediaPipe sang 3 góc Euler (pitch, yaw, roll) đơn vị độ.
-    - pitch: gập/ngửa đầu (cúi xuống bàn hay ngửa ra sau)
+    Quy ước dấu đã kiểm chứng trên dữ liệu MediaPipe Face Landmarker:
+    - pitch < 0: cúi / gục đầu xuống; pitch > 0: ngửa đầu lên
     - yaw: quay đầu trái/phải
-    - roll: nghiêng đầu sang vai (chống cằm)
+    - roll: nghiêng đầu sang vai
     """
     mat = np.asarray(transformation_matrix, dtype=np.float64)
     if mat.shape != (4, 4):
         return 0.0, 0.0, 0.0
 
-    # Lấy khối xoay 3x3 và chuẩn hóa từng cột để loại bỏ hệ số tỉ lệ (scale)
     rot = mat[:3, :3].copy()
     for col in range(3):
         norm = np.linalg.norm(rot[:, col])
@@ -310,7 +359,6 @@ def compute_euler_angles_from_matrix(transformation_matrix: np.ndarray) -> Tuple
     yaw_deg = math.degrees(yaw_rad)
     roll_deg = math.degrees(roll_rad)
 
-    # Chuẩn hóa điểm nhảy +-180 độ về quanh 0 độ cho tư thế nhìn thẳng tự nhiên
     if pitch_deg > 90.0:
         pitch_deg -= 180.0
     elif pitch_deg < -90.0:
@@ -362,7 +410,6 @@ def extract_frame_features(
     if not face_landmarks_list:
         return FrameFeatures(timestamp_sec=float(timestamp_sec), valid=False)
 
-    # Lấy khuôn mặt chính đầu tiên (num_faces=1)
     face_lms = face_landmarks_list[0]
     landmarks_xy = np.array(
         [[lm.x * frame_width, lm.y * frame_height] for lm in face_lms],
@@ -373,13 +420,11 @@ def extract_frame_features(
     mar = compute_mar(landmarks_xy)
     gaze_x_dev, gaze_y_dev, is_gaze_off = compute_gaze_deviation(landmarks_xy, ear, thresholds)
 
-    # Góc tư thế đầu từ ma trận xoay 4x4
     pitch, yaw, roll = 0.0, 0.0, 0.0
     matrices = getattr(detection_result, "facial_transformation_matrixes", None)
     if matrices:
         pitch, yaw, roll = compute_euler_angles_from_matrix(matrices[0])
 
-    # Biểu cảm khuôn mặt từ Blendshapes
     eye_blink, brow_down, brow_inner_up, mouth_frown = 0.0, 0.0, 0.0, 0.0
     blendshapes = getattr(detection_result, "face_blendshapes", None)
     if blendshapes:
@@ -389,6 +434,7 @@ def extract_frame_features(
         timestamp_sec=float(timestamp_sec),
         valid=True,
         ear=ear,
+        ear_raw=ear,
         mar=mar,
         pitch=pitch,
         yaw=yaw,
@@ -404,33 +450,37 @@ def extract_frame_features(
 
 
 # ==============================================================================
-# 5. HIỆU CHUẨN CÁ NHÂN HÓA Ở TẦNG KHUNG HÌNH (FRAME-LEVEL CALIBRATION)
+# 5. HIỆU CHUẨN CÁ NHÂN HÓA Ở TẦNG KHUNG HÌNH (ANATOMICAL vs SESSION POSE)
 # ==============================================================================
 
-def apply_frame_calibration(
+def compute_ear_scale(ear_base: float, ref_ear: float = REF_EAR) -> float:
+    """Tính hệ số nhân chuẩn hóa EAR: ref_ear / clip(ear_base, 0.12, 0.45)."""
+    clipped_base = float(np.clip(ear_base, EAR_BASE_CLIP_MIN, EAR_BASE_CLIP_MAX))
+    return float(ref_ear / clipped_base)
+
+
+def apply_ear_calibration(
     frame: FrameFeatures,
-    user_baseline: Optional[UserBaseline],
-    train_reference: Optional[Dict[str, float]] = None,
+    user_baseline: Optional[Union[UserBaseline, float]],
+    ref_ear: float = REF_EAR,
     thresholds: Optional[Dict[str, float]] = None,
 ) -> FrameFeatures:
     """
-    Dịch chuyển phân phối của từng người dùng về cùng mặt bằng chuẩn với tập Train.
-    Công thức: calibrated = raw - user_baseline + train_focused_median.
+    Hiệu chuẩn nhân tỷ lệ CHỈ CHO EAR (bất biến phiên quay, giữ nguyên góc đầu thô):
+        ear_cal = ear_raw * (ref_ear / clip(ear_base, 0.12, 0.45))
 
-    Thực hiện ở tầng từng khung hình (trước khi gộp cửa sổ 5 giây) giúp các ngưỡng
-    cố định như PERCLOS (EAR < 0.21) hoạt động chính xác với cả người mắt to lẫn mắt nhỏ.
+    Đồng thời lưu giữ ear_raw để aggregate_window_features tính song song cột đối chứng thô.
     """
     if not frame.valid or user_baseline is None:
         return replace(frame)
 
-    ref = train_reference or DEFAULT_FOCUSED_MEDIANS
+    ear_base = user_baseline.ear if isinstance(user_baseline, UserBaseline) else float(user_baseline)
     cfg = thresholds or DEFAULT_THRESHOLDS
 
-    cal_ear = max(0.0, frame.ear - user_baseline.ear + float(ref.get("ear", DEFAULT_FOCUSED_MEDIANS["ear"])))
-    cal_pitch = frame.pitch - user_baseline.pitch + float(ref.get("pitch", DEFAULT_FOCUSED_MEDIANS["pitch"]))
-    cal_yaw = frame.yaw - user_baseline.yaw + float(ref.get("yaw", DEFAULT_FOCUSED_MEDIANS["yaw"]))
+    raw_ear = frame.ear_raw if frame.ear_raw is not None else frame.ear
+    scale = compute_ear_scale(ear_base, ref_ear=ref_ear)
+    cal_ear = max(0.0, float(raw_ear) * scale)
 
-    # Cập nhật lại cờ lệch ánh nhìn dựa trên EAR đã hiệu chuẩn
     is_eye_open = cal_ear >= cfg["ear_closed_threshold"]
     cal_gaze_off = bool(
         is_eye_open
@@ -443,14 +493,33 @@ def apply_frame_calibration(
     return replace(
         frame,
         ear=float(cal_ear),
-        pitch=float(cal_pitch),
-        yaw=float(cal_yaw),
+        ear_raw=float(raw_ear),
         is_gaze_off=cal_gaze_off,
     )
 
 
+def apply_session_pose_calibration(
+    frame: FrameFeatures,
+    user_baseline: Optional[UserBaseline],
+) -> FrameFeatures:
+    """
+    Hiệu chuẩn góc đầu (pitch, yaw, roll) CHỈ DÀNH CHO TẦNG RULE HÌNH HỌC TRÊN WEBCAM APP
+    (nơi bước Calibration phím 'C' và lúc học diễn ra trong cùng một phiên ngồi).
+    TUYỆT ĐỐI KHÔNG dùng hàm này khi trích xuất dữ liệu ML xuyên video của UTA-RLDD.
+    """
+    if not frame.valid or user_baseline is None:
+        return replace(frame)
+
+    return replace(
+        frame,
+        pitch=float(frame.pitch - user_baseline.pitch),
+        yaw=float(frame.yaw - user_baseline.yaw),
+        roll=float(frame.roll - user_baseline.roll),
+    )
+
+
 # ==============================================================================
-# 6. TỔNG HỢP CỬA SỔ TRƯỢT 5 GIÂY (FPS-AGNOSTIC WINDOW AGGREGATION)
+# 6. TỔNG HỢP CỬA SỔ TRƯỢT 10 GIÂY (FPS-AGNOSTIC WINDOW AGGREGATION)
 # ==============================================================================
 
 def _compute_time_weights(timestamps: np.ndarray) -> np.ndarray:
@@ -465,7 +534,6 @@ def _compute_time_weights(timestamps: np.ndarray) -> np.ndarray:
         return np.array([1.0 / 30.0], dtype=np.float64)
 
     diffs = np.diff(timestamps)
-    # Bảo đảm không âm và chặn ngưỡng trên MAX_FRAME_DT_SEC
     diffs = np.clip(diffs, 1e-4, MAX_FRAME_DT_SEC)
     first_dt = float(np.median(diffs))
 
@@ -475,30 +543,36 @@ def _compute_time_weights(timestamps: np.ndarray) -> np.ndarray:
     return weights
 
 
-def _count_blinks_hysteresis(
+def _analyze_eye_closures(
     valid_frames: Sequence[FrameFeatures],
     thresholds: Dict[str, float],
-) -> int:
+) -> Tuple[int, float]:
     """
-    Đếm số lần chớp mắt hợp lệ bằng máy trạng thái có trễ (Hysteresis).
-    - Đóng mắt: EAR < 0.21 hoặc eye_blink_score > 0.55
-    - Mở lại:   EAR >= 0.23 và eye_blink_score <= 0.45
-    Chỉ tính là 1 lần chớp mắt nếu thời gian đóng nằm trong [0.05s, 0.40s].
+    Phân tích chuỗi sự kiện đóng/mở mắt bằng máy trạng thái có trễ (Hysteresis):
+    - Chớp mắt nhanh (blink_rate): chỉ đếm sự kiện đóng-mở hoàn chỉnh trong [0.05s, 0.40s].
+    - Thời lượng nhắm mắt trung bình (avg_closure_duration_sec): tính trên mọi cơn nhắm >= 0.05s,
+      kể cả nhắm kéo dài (> 0.40s) hoặc đang nhắm tới cuối cửa sổ, chặn trần tại 3.00s.
     """
     ear_close = thresholds["ear_closed_threshold"]
     ear_open = thresholds["ear_open_hysteresis"]
     blink_close = thresholds["eye_blink_blendshape_threshold"]
     blink_open = thresholds.get("eye_open_blendshape_hysteresis", 0.45)
     min_dur = thresholds["blink_min_duration_sec"]
-    max_dur = thresholds["blink_max_duration_sec"]
+    blink_max_dur = thresholds["blink_max_duration_sec"]
+    closure_max_dur = thresholds.get("closure_max_duration_sec", 3.00)
 
     is_closed_state = False
     close_start_ts: Optional[float] = None
     blink_count = 0
+    closure_durations: List[float] = []
 
     for idx, frame in enumerate(valid_frames):
-        # Nếu có khoảng hở thời gian lớn (mất dấu mặt), reset máy trạng thái để tránh đếm nhầm
+        # Nếu có khoảng hở thời gian lớn (mất dấu mặt), chốt cơn nhắm trước đó (nếu hợp lệ) rồi reset
         if idx > 0 and (frame.timestamp_sec - valid_frames[idx - 1].timestamp_sec) > MAX_FRAME_DT_SEC:
+            if is_closed_state and close_start_ts is not None:
+                prev_dur = valid_frames[idx - 1].timestamp_sec - close_start_ts
+                if prev_dur >= min_dur:
+                    closure_durations.append(float(min(prev_dur, closure_max_dur)))
             is_closed_state = False
             close_start_ts = None
 
@@ -512,26 +586,37 @@ def _count_blinks_hysteresis(
         else:
             if cond_open and close_start_ts is not None:
                 duration = frame.timestamp_sec - close_start_ts
-                if min_dur <= duration <= max_dur:
+                if min_dur <= duration <= blink_max_dur:
                     blink_count += 1
+                if duration >= min_dur:
+                    closure_durations.append(float(min(duration, closure_max_dur)))
                 is_closed_state = False
                 close_start_ts = None
 
-    return blink_count
+    # Nếu kết thúc cửa sổ mà mắt vẫn đang nhắm (microsleep / ngủ gục kéo dài)
+    if is_closed_state and close_start_ts is not None and valid_frames:
+        end_dur = valid_frames[-1].timestamp_sec - close_start_ts
+        if end_dur >= min_dur:
+            closure_durations.append(float(min(end_dur, closure_max_dur)))
+
+    avg_closure_dur = float(np.mean(closure_durations)) if closure_durations else 0.0
+    return blink_count, avg_closure_dur
 
 
 def aggregate_window_features(
     frames: Sequence[FrameFeatures],
-    window_size_sec: float = 5.0,
+    window_size_sec: float = DEFAULT_WINDOW_SIZE_SEC,
     thresholds: Optional[Dict[str, float]] = None,
     expected_total_frames: Optional[int] = None,
+    ear_base: Optional[float] = None,
 ) -> WindowFeatures:
     """
-    Tổng hợp chuỗi FrameFeatures trong cửa sổ trượt thành đúng 18 đặc trưng chuẩn.
-    Hoàn toàn độc lập với FPS nhờ dùng trọng số thời gian thực tế (timestamps).
+    Tổng hợp chuỗi FrameFeatures trong cửa sổ 10.0s thành 20 đặc trưng ML chuẩn
+    cùng các cột đối chứng thô (ear_mean_raw, perclos_raw, pitch_mean_raw...).
     """
     cfg = thresholds or DEFAULT_THRESHOLDS
     total_count = expected_total_frames if expected_total_frames is not None else len(frames)
+    resolved_ear_base = float(ear_base) if ear_base is not None else REF_EAR
 
     valid_frames = sorted(
         [f for f in frames if f.valid],
@@ -539,7 +624,7 @@ def aggregate_window_features(
     )
 
     if total_count <= 0 or not valid_frames:
-        return WindowFeatures(valid_frame_ratio=0.0)
+        return WindowFeatures(valid_frame_ratio=0.0, ear_base=resolved_ear_base)
 
     valid_ratio = float(np.clip(len(valid_frames) / float(total_count), 0.0, 1.0))
 
@@ -548,6 +633,10 @@ def aggregate_window_features(
     total_valid_time = float(np.sum(dt_weights))
 
     ears = np.array([f.ear for f in valid_frames], dtype=np.float64)
+    ears_raw = np.array(
+        [f.ear_raw if f.ear_raw is not None else f.ear for f in valid_frames],
+        dtype=np.float64,
+    )
     mars = np.array([f.mar for f in valid_frames], dtype=np.float64)
     pitches = np.array([f.pitch for f in valid_frames], dtype=np.float64)
     yaws = np.array([f.yaw for f in valid_frames], dtype=np.float64)
@@ -558,76 +647,75 @@ def aggregate_window_features(
     brow_ups = np.array([f.brow_inner_up for f in valid_frames], dtype=np.float64)
     mouth_frowns = np.array([f.mouth_frown for f in valid_frames], dtype=np.float64)
 
-    # Tính các tỉ lệ theo trọng số thời gian thực (FPS-agnostic)
+    # PERCLOS (calibrated) & PERCLOS_raw (uncalibrated ablation) theo trọng số thời gian thực
     is_eye_closed = (ears < cfg["ear_closed_threshold"]) | (blink_scores > cfg["eye_blink_blendshape_threshold"])
     perclos = float(np.sum(dt_weights * is_eye_closed.astype(np.float64)) / (total_valid_time + EPSILON))
+
+    is_eye_closed_raw = (ears_raw < cfg["ear_closed_threshold"]) | (blink_scores > cfg["eye_blink_blendshape_threshold"])
+    perclos_raw = float(np.sum(dt_weights * is_eye_closed_raw.astype(np.float64)) / (total_valid_time + EPSILON))
 
     is_yawning = mars > cfg["mar_yawn_threshold"]
     yawn_ratio = float(np.sum(dt_weights * is_yawning.astype(np.float64)) / (total_valid_time + EPSILON))
 
     gaze_off_center_ratio = float(np.sum(dt_weights * gaze_offs) / (total_valid_time + EPSILON))
 
-    # Tần suất chớp mắt chuẩn hóa về thang đo window_size_sec (5.0 giây)
-    n_blinks = _count_blinks_hysteresis(valid_frames, cfg)
+    n_blinks, avg_closure_dur = _analyze_eye_closures(valid_frames, cfg)
     blink_rate = float(n_blinks * (window_size_sec / (total_valid_time + EPSILON)))
 
-    result = WindowFeatures(
+    # Biên độ gục đầu nội tại cửa sổ: pitch âm khi cúi gục đầu -> median(pitch) - min(pitch) >= 0
+    pitch_drop_max = float(max(0.0, np.median(pitches) - np.min(pitches)))
+
+    return WindowFeatures(
         valid_frame_ratio=valid_ratio,
         ear_mean=float(np.mean(ears)),
         ear_std=float(np.std(ears)),
         ear_min=float(np.min(ears)),
+        ear_p10=float(np.percentile(ears, 10)),
         perclos=float(np.clip(perclos, 0.0, 1.0)),
         blink_rate=blink_rate,
+        avg_closure_duration_sec=avg_closure_dur,
+        eye_blink_mean=float(np.mean(blink_scores)),
         mar_mean=float(np.mean(mars)),
         mar_max=float(np.max(mars)),
+        mar_p90=float(np.percentile(mars, 90)),
         yawn_ratio=float(np.clip(yawn_ratio, 0.0, 1.0)),
-        pitch_mean=float(np.mean(pitches)),
         pitch_std=float(np.std(pitches)),
-        yaw_mean=float(np.mean(yaws)),
         yaw_std=float(np.std(yaws)),
-        roll_mean=float(np.mean(rolls)),
         roll_std=float(np.std(rolls)),
+        pitch_drop_max=pitch_drop_max,
         gaze_off_center_ratio=float(np.clip(gaze_off_center_ratio, 0.0, 1.0)),
         brow_down_mean=float(np.mean(brow_downs)),
         brow_inner_up_mean=float(np.mean(brow_ups)),
         mouth_frown_mean=float(np.mean(mouth_frowns)),
+        ear_base=resolved_ear_base,
+        ear_mean_raw=float(np.mean(ears_raw)),
+        perclos_raw=float(np.clip(perclos_raw, 0.0, 1.0)),
+        pitch_mean_raw=float(np.mean(pitches)),
+        yaw_mean_raw=float(np.mean(yaws)),
+        roll_mean_raw=float(np.mean(rolls)),
     )
-    return result
 
 
 # ==============================================================================
-# 7. QUY TẮC ÁNH XẠ 3 NHÃN MỤC TIÊU (DÙNG CHUNG CHO PHASE 2)
+# 7. QUY TẮC ÁNH XẠ 3 NHÃN MỤC TIÊU UTA-RLDD (V2 PURE 3-CLASS)
 # ==============================================================================
 
-def map_target_label(
-    source_type: str,
-    engagement: Optional[int] = None,
-    boredom: Optional[int] = None,
-) -> Optional[int]:
+def map_target_label(raw_label: Union[str, int, None]) -> Optional[int]:
     """
-    Ánh xạ nhãn gốc từ DAiSEE hoặc tập Drowsiness ngoài về đúng 3 lớp theo thứ tự ưu tiên:
-    - 2 (Drowsy_Disengaged): EXTERNAL_DROWSY hoặc DAiSEE Engagement == 0
-    - 1 (Bored_Distracted):  DAiSEE Boredom >= 2 hoặc Engagement == 1
-    - 0 (Focused):           EXTERNAL_ALERT hoặc DAiSEE (Engagement >= 2 và Boredom <= 1)
-    Trả về None nếu là mẫu ngoại lệ cần loại bỏ.
+    Ánh xạ nhãn gốc từ UTA-RLDD sang đúng 3 lớp mục tiêu:
+    - 0 (Focused_Alert):     "0", 0, "alert", "external_alert"
+    - 1 (Low_Vigilant):      "5", 5, "low_vigilant", "low vigilant", "external_low_vigilant"
+    - 2 (Drowsy_Disengaged): "10", 10, "drowsy", "external_drowsy"
+    Trả về None nếu là nhãn lạ/không hợp lệ.
     """
-    if source_type == "EXTERNAL_DROWSY" or (
-        source_type == "DAISEE" and engagement is not None and engagement == 0
-    ):
-        return 2
-    elif (
-        source_type == "DAISEE"
-        and ((boredom is not None and boredom >= 2) or (engagement is not None and engagement == 1))
-    ):
-        return 1
-    elif source_type == "EXTERNAL_ALERT" or (
-        source_type == "DAISEE"
-        and engagement is not None
-        and boredom is not None
-        and engagement >= 2
-        and boredom <= 1
-    ):
-        return 0
-    else:
+    if raw_label is None:
         return None
 
+    token = str(raw_label).strip().lower().replace("-", "_").replace(" ", "_")
+    if token in {"0", "alert", "external_alert", "focused"}:
+        return 0
+    if token in {"5", "low_vigilant", "lowvigilant", "external_low_vigilant"}:
+        return 1
+    if token in {"10", "drowsy", "external_drowsy"}:
+        return 2
+    return None
