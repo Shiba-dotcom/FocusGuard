@@ -99,7 +99,7 @@ DEFAULT_THRESHOLDS: Dict[str, float] = {
     "blink_min_duration_sec": 0.05,         # Đóng mắt quá nhanh < 50ms là nhiễu
     "blink_max_duration_sec": 0.40,         # Nhắm <= 400ms được đếm là chớp mắt nhanh (blink_rate)
     "closure_max_duration_sec": 3.00,       # Trần thời lượng nhắm mắt cho avg_closure_duration_sec
-    "mar_yawn_threshold": 0.20,             # Ngưỡng MAR viền môi trong (Inner Lip) phát hiện ngáp
+    "mar_yawn_threshold": 0.25,             # Ngưỡng MAR viền môi trong phát hiện ngáp (chốt sau Sanity Check 2.0)
     "gaze_x_dev_threshold": 0.15,           # Độ lệch đồng tử ngang cho phép
     "gaze_y_dev_threshold": 0.18,           # Độ lệch đồng tử dọc cho phép
     "baseline_max_blink_score": 0.30,       # Chỉ lấy frame mắt mở (eye_blink < 0.30) tính ear_base
@@ -187,22 +187,37 @@ class UserBaseline:
     ) -> Optional["UserBaseline"]:
         """
         Tính trung vị (median) cho UserBaseline.
-        Khi tính ear_base, chỉ giữ các frame hợp lệ không đang chớp mắt (eye_blink_score < 0.30).
+        Chỉ dùng open_frames (eye_blink_score < 0.30) khi đạt ít nhất max(5, 15% valid_frames);
+        ngược lại fallback lấy trung vị nửa trên (top 50%) giá trị ear_raw trong valid_frames.
         """
         valid_frames = [f for f in frames if f.valid]
         if not valid_frames:
             return None
 
         open_frames = [f for f in valid_frames if f.eye_blink_score < max_blink_score]
-        ear_source = open_frames if open_frames else valid_frames
-        raw_ears = [f.ear_raw if f.ear_raw is not None else f.ear for f in ear_source]
+        min_open = max(5, int(0.15 * len(valid_frames)))
+
+        if len(open_frames) >= min_open:
+            raw_ears = [f.ear_raw if f.ear_raw is not None else f.ear for f in open_frames]
+            ear_base = float(np.median(raw_ears))
+            n_used = len(open_frames)
+        else:
+            all_raw_ears = np.sort(
+                np.array(
+                    [f.ear_raw if f.ear_raw is not None else f.ear for f in valid_frames],
+                    dtype=np.float64,
+                )
+            )
+            top_half = all_raw_ears[len(all_raw_ears) // 2 :]
+            ear_base = float(np.median(top_half))
+            n_used = int(len(top_half))
 
         return cls(
-            ear=float(np.median(raw_ears)),
+            ear=ear_base,
             pitch=float(np.median([f.pitch for f in valid_frames])),
             yaw=float(np.median([f.yaw for f in valid_frames])),
             roll=float(np.median([f.roll for f in valid_frames])),
-            n_frames_used=len(ear_source),
+            n_frames_used=n_used,
         )
 
 
@@ -277,7 +292,7 @@ def compute_ear(landmarks_xy: np.ndarray) -> float:
 
 
 def compute_mar(landmarks_xy: np.ndarray) -> float:
-    """Tính MAR (độ mở miệng) từ 8 điểm viền môi trong (ngáp > 0.20)."""
+    """Tính MAR (độ mở miệng) từ 8 điểm viền môi trong (ngáp > 0.25)."""
     left_corner = landmarks_xy[INNER_LIP_CORNERS[0]]
     right_corner = landmarks_xy[INNER_LIP_CORNERS[1]]
     mouth_width = _euclid_2d(left_corner, right_corner)
@@ -363,6 +378,10 @@ def compute_euler_angles_from_matrix(transformation_matrix: np.ndarray) -> Tuple
         pitch_deg -= 180.0
     elif pitch_deg < -90.0:
         pitch_deg += 180.0
+
+    # Đảo dấu theo hệ trục camera OpenGL của MediaPipe (+X phải, +Y lên, +Z ra ngoài):
+    # Xoay thuận chiều quanh +X (atan2 > 0) là cúi đầu xuống -> đảo dấu để pitch < 0 = cúi/gục đầu, pitch > 0 = ngửa đầu.
+    pitch_deg = -pitch_deg
 
     if roll_deg > 90.0:
         roll_deg -= 180.0
@@ -662,8 +681,9 @@ def aggregate_window_features(
     n_blinks, avg_closure_dur = _analyze_eye_closures(valid_frames, cfg)
     blink_rate = float(n_blinks * (window_size_sec / (total_valid_time + EPSILON)))
 
-    # Biên độ gục đầu nội tại cửa sổ: pitch âm khi cúi gục đầu -> median(pitch) - min(pitch) >= 0
-    pitch_drop_max = float(max(0.0, np.median(pitches) - np.min(pitches)))
+    # Biên độ gục đầu nội tại cửa sổ: pitch âm khi cúi gục đầu -> dùng P5 thay cho min
+    # để chống nhiễu 1-3 frame MediaPipe mà vẫn bắt trọn cú gục đầu thật (>= 0.5s)
+    pitch_drop_max = float(max(0.0, np.median(pitches) - np.percentile(pitches, 5)))
 
     return WindowFeatures(
         valid_frame_ratio=valid_ratio,

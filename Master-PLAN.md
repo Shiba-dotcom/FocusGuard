@@ -2,7 +2,7 @@
 
 > **Trạng thái:** Bản kế hoạch chính thức V2 (Clean-Slate Single-Domain Architecture — bản V1 hỗn hợp DAiSEE+UTA-RLDD đã được lưu trữ tại git tag `v1-archive`).  
 > **Phạm vi dữ liệu:** 100% **UTA-RLDD** — toàn bộ 10 gói `Fold1_part1.zip` .. `Fold5_part2.zip` (`60` người tham gia × `3` trạng thái = `180` video).  
-> **Cấu hình đã chốt:** `WINDOW_SIZE_SEC = 10.0s`, `30` cửa sổ không chồng lấn/video (`5,400` dòng cân bằng `1:1:1`), `20` đặc trưng ML bất biến phiên quay (`Schema v2` = `33` cột), hiệu chuẩn nhân tỷ lệ cho EAR (`REF_EAR = 0.280`), ngưỡng ngáp `mar_yawn_threshold = 0.20`, ngưỡng chất lượng thống nhất `valid_frame_ratio >= 0.50`.
+> **Cấu hình đã chốt:** `WINDOW_SIZE_SEC = 10.0s`, `30` cửa sổ không chồng lấn/video (`5,400` dòng cân bằng `1:1:1`), `20` đặc trưng ML bất biến phiên quay (`Schema v2` = `33` cột), hiệu chuẩn nhân tỷ lệ cho EAR (`REF_EAR = 0.280`), ngưỡng ngáp `mar_yawn_threshold = 0.25`, ngưỡng chất lượng thống nhất `valid_frame_ratio >= 0.50`.
 
 ---
 
@@ -83,9 +83,10 @@ ML_Study/
 
 ### 3.1. Hiệu chuẩn Nhân Tỷ lệ cho EAR (`apply_ear_calibration`) & Lọc Nháy mắt Baseline
 1. **Lọc frame không nháy mắt khi tính `ear_base`:**
-   - Từ đoạn `[5.0s, 35.0s]` của video `0 - Alert` (khi trích xuất dataset) hoặc `3.0s` đầu khi nhấn phím `C` (trên Webcam App), chỉ giữ các frame hợp lệ đang **không nhắm/chớp mắt**:
-     $$\text{valid\_open\_frames} = \{f \mid f.\text{valid} = \text{True} \;\land\; f.\text{eye\_blink\_score} < 0.30\}$$
-   - Tính $\text{ear\_base} = \text{median}(\{f.\text{ear} \mid f \in \text{valid\_open\_frames}\})$ (nếu tất cả frame đều có `eye_blink_score >= 0.30`, fallback về toàn bộ `valid_frames`).
+   - Từ đoạn `[5.0s, 35.0s]` của video `0 - Alert` (khi trích xuất dataset) hoặc `3.0s` đầu khi nhấn phím `C` (trên Webcam App), lọc các frame hợp lệ đang **không nhắm/chớp mắt**:
+     $$\text{open\_frames} = \{f \mid f.\text{valid} = \text{True} \;\land\; f.\text{eye\_blink\_score} < 0.30\}$$
+   - Chỉ sử dụng `open_frames` khi đủ số lượng tối thiểu $\text{min\_open} = \max(5,\; \lfloor 0.15 \times |\text{valid\_frames}| \rfloor)$ và tính $\text{ear\_base} = \text{median}(\{f.\text{ear\_raw} \mid f \in \text{open\_frames}\})$.
+   - Ngược lại (`len(open_frames) < min_open`, ví dụ người mắt nhỏ bẩm sinh có nền `eyeBlink` quanh `0.30–0.35`), **fallback lấy trung vị của nửa trên (top 50%) giá trị `ear_raw`** trong `valid_frames` để chống lệch do vài frame nhiễu lọt lọc.
    - Trên video `0 - Alert`, các cửa sổ Train/Eval chỉ lấy mẫu từ sau giây `35.0` để tránh trùng với đoạn baseline `[5.0s, 35.0s]`.
 2. **Phép nhân tỷ lệ về hằng số sinh lý cố định `REF_EAR = 0.280`:**
    - Không dùng phép cộng/trừ tuyến tính (vì biên độ dao động mắt nhỏ khác biên độ mắt to) và không dùng thống kê tập Train khi trích xuất (tránh rò rỉ giữa các fold):
@@ -96,14 +97,14 @@ ML_Study/
    - Lưu đồng thời `ear_base`, `ear_mean_raw`, `perclos_raw` (tính từ $\text{EAR}_{\text{raw}} < 0.21$) và `pitch_mean_raw`, `yaw_mean_raw`, `roll_mean_raw` trong `METADATA_COLUMNS` để kiểm chứng hiệu quả của Calibration và chứng minh vắng bóng Session Leakage ở Notebook 02.
 
 ### 3.2. Quy ước Dấu Góc `pitch` & Công thức `pitch_drop_max`
-- Trong `compute_euler_angles_from_matrix(transformation_matrix)`:
-  $$\text{pitch} = \text{atan2}(R_{2,1},\; R_{2,2}) \times \frac{180}{\pi}, \quad \text{chuẩn hóa về } [-90^\circ, +90^\circ]$$
+- Trong `compute_euler_angles_from_matrix(transformation_matrix)` (đảo dấu từ góc xoay quanh trục $+X$ của hệ trục camera OpenGL MediaPipe, đã kiểm chứng trực tiếp trên ảnh cực trị Sanity Check 2.0 `pitch_sign_verification.png`):
+  $$\text{pitch} = -\text{atan2}(R_{2,1},\; R_{2,2}) \times \frac{180}{\pi}, \quad \text{chuẩn hóa về } [-90^\circ, +90^\circ]$$
 - **Quy ước dấu đã kiểm chứng trên mã nguồn & dữ liệu trích xuất từ MediaPipe FaceLandmarker:**
   - **Cúi / gục đầu xuống** làm góc `pitch` **âm xuống ($\text{pitch} < 0^\circ$)**.
   - **Ngửa đầu lên** làm góc `pitch` **dương lên ($\text{pitch} > 0^\circ$)**.
 - **Công thức biên độ gục đầu nội tại cửa sổ (`pitch_drop_max`):**
-  $$\text{pitch\_drop\_max} = \max\Big(0.0,\; \text{median}(\text{pitch}_{\text{win}}) - \min(\text{pitch}_{\text{win}})\Big)$$
-  Chỉ số này đo mức độ gục đầu sâu nhất so với tư thế trung vị của chính cửa sổ `10s` đó, nên **bất biến 100% với góc đặt camera** của từng buổi quay.
+  $$\text{pitch\_drop\_max} = \max\Big(0.0,\; \text{median}(\text{pitch}_{\text{win}}) - P_5(\text{pitch}_{\text{win}})\Big)$$
+  Dùng phân vị 5% ($P_5$, tương đương `0.5s` trong cửa sổ `10s`) thay cho `min` để vừa bắt trọn cú gục đầu thật ($\ge 0.5\text{s}$), vừa chống nhiễu nhảy tọa độ tức thời 1–3 frame của MediaPipe và **bất biến 100% với góc đặt camera** của từng buổi quay.
 
 ### 3.3. Tách biệt `blink_rate` và `avg_closure_duration_sec`
 - Giữ nguyên máy trạng thái có trễ (Hysteresis: đóng khi `EAR < 0.21` hoặc `eye_blink_score > 0.55`; mở lại khi `EAR >= 0.23` và `eye_blink_score <= 0.45`):
@@ -113,9 +114,9 @@ ML_Study/
     $$\text{avg\_closure\_duration\_sec} = \frac{1}{|C|} \sum_{d \in C} \min(d,\; 3.00) \quad (\text{với } d \ge 0.05\text{s},\; \text{trả về } 0.0 \text{ nếu } C = \emptyset)$$
     Nhờ nới trần lên `[0.05s, 3.00s]`, các cửa sổ `Drowsy` nhắm mắt kéo dài `> 0.40s` sẽ cho giá trị lớn rõ rệt (`0.5s – 3.0s`) thay vì bị rớt về `0.0`.
 
-### 3.4. Hiệu chỉnh Thang đo `MAR` (`mar_yawn_threshold = 0.20`) & Mở rộng Nhóm Miệng
-- Với công thức `compute_mar` dùng 8 điểm viền môi trong (Inner Lip), kiểm toán thực tế cho thấy `median(mar_mean) ≈ 0.006` và `p99(mar_max) ≈ 0.31`.
-- Hạ ngưỡng ngáp từ `0.60` xuống **`mar_yawn_threshold = 0.20`** (và kiểm chứng thực nghiệm trên 3–5 video có ngáp của `Fold1_part1` ở Bước 2.0 trước khi trích xuất toàn bộ 180 video).
+### 3.4. Hiệu chỉnh Thang đo `MAR` (`mar_yawn_threshold = 0.25`) & Mở rộng Nhóm Miệng
+- Với công thức `compute_mar` dùng 8 điểm viền môi trong (Inner Lip), kiểm toán thực tế và Sanity Check 2.0 trên `Fold1_part1` (`270` cửa sổ) cho thấy không ngáp `mar_max <= 0.1513` (`0.00%` báo giả ở `>= 0.20`), trong khi ngáp thật ở Lớp 2 đạt `mar_max = 0.5057 (p99) – 0.9498 (max)`.
+- Hạ ngưỡng ngáp từ `0.60` và chốt cứng **`mar_yawn_threshold = 0.25`** (sau Sanity Check 2.0 trên `Fold1_part1`) để vừa tạo biên an toàn chống nhiễu nói chuyện/cười vừa bắt trọn ngáp thật.
 - Bổ sung `mar_p90` (phân vị 90% MAR trong cửa sổ `10s`) để bắt trọn trạng thái hé/mở miệng kéo dài khi ngáp.
 
 ### 3.5. Cấu hình Cửa sổ `10.0s`, Lấy mẫu Mù nhãn & Tự động Xoay Video Điện thoại
@@ -142,10 +143,10 @@ ML_Study/
 ## 4. LỘ TRÌNH TRIỂN KHAI 5 BƯỚC (V2)
 
 1. **Bước 1 — Core Module & Unit Tests (`src/core/feature_extractor.py`, `src/core/__init__.py`, `scripts/test_extractor_local.py`):**
-   - Cài đặt đầy đủ Schema v2 (33 cột), hàm `apply_ear_calibration` nhân tỷ lệ với `REF_EAR = 0.280`, `UserBaseline.from_frames` lọc `eye_blink_score < 0.30`, `pitch_drop_max = max(0, median - min)`, `avg_closure_duration_sec` trong `[0.05s, 3.00s]`, `mar_yawn_threshold = 0.20`, `map_target_label` cho 3 lớp UTA-RLDD.
+   - Cài đặt đầy đủ Schema v2 (33 cột), hàm `apply_ear_calibration` nhân tỷ lệ với `REF_EAR = 0.280`, `UserBaseline.from_frames` lọc `eye_blink_score < 0.30` (fallback top-50% `ear_raw` nếu ít `open_frames`), `pitch_drop_max = max(0, median - P_5)`, `avg_closure_duration_sec` trong `[0.05s, 3.00s]`, `mar_yawn_threshold = 0.25`, `map_target_label` cho 3 lớp UTA-RLDD.
    - Chạy kiểm thử synthetic pass 100% tại local.
 2. **Bước 2 — Kiểm chứng Ngưỡng Ngáp & Trích xuất 10 Parts UTA-RLDD (`notebooks/01_feature_extraction/`):**
-   - **2.0:** Sanity check ngưỡng `mar_yawn_threshold = 0.20` trên 3–5 video có ngáp và không ngáp từ `Fold1_part1`.
+   - **2.0:** Sanity check khảo sát ngưỡng `mar_yawn_threshold` (`0.15 -> 0.35`) và kiểm chứng dấu `pitch` trên 3 subject đầu từ `Fold1_part1` (đã hoàn tất và chốt `mar_yawn_threshold = 0.25`, `pitch_deg = -pitch_deg`).
    - **2.1:** Trích xuất cuốn chiếu toàn bộ 10 parts (`Fold1_part1` .. `Fold5_part2`, hỗ trợ nạp từ Private Kaggle Dataset hoặc Google Drive API/OAuth Token), xử lý xoay video tự động, quy trình 2 pha theo từng `subject_id` (tính `ear_base` từ `[5s, 35s]` của video `0`, rồi lấy mẫu đều `30` cửa sổ `10s` không dùng `_score_window_purity` trên cả 3 video `0`, `5`, `10`).
 3. **Bước 3 — Tổng hợp & Kiểm toán Local (`scripts/prepare_clean_dataset.py`, `notebooks/02a_local_eda_and_cleaning.ipynb`):**
    - Hợp nhất các batch 10 parts (~5,400 dòng, 60 subjects, 5 folds), chỉ áp Gatekeeper mù nhãn `valid_frame_ratio >= 0.50`, kiểm toán Single-Feature ROC-AUC nội bộ cho cả 3 cặp `0 vs 2`, `0 vs 1`, `1 vs 2`.

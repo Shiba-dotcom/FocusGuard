@@ -34,3 +34,12 @@ Thumbs.db
 output.txt
 tmp/
 *.tmp
+
+# Thư mục lưu plan thảo luận nội bộ (không push lên Git)
+Steps/
+steps/
+
+# Hình ảnh EDA & kiểm tra sanity cục bộ (giữ dataset_features_cleaned.csv và dataset_audit_report.json trên Git)
+data/eda_figures/
+data/training_figures/
+data/sanity_check_v2/
