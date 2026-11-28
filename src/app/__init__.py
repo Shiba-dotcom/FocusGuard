@@ -10,6 +10,7 @@ from src.app.model_loader import (
     compute_causal_temporal_vector_from_seq,
     pad_seq_left_replicate,
 )
+from src.app.pomodoro import PomodoroTimer, recommend_break
 from src.app.rule_engine import GeometricRuleEngine, HybridDecision, RuleConfig, RuleStatus
 from src.app.webcam_app import WebcamAppSession
 
@@ -22,10 +23,12 @@ __all__ = [
     "HUDRenderer",
     "HybridDecision",
     "ModelPrediction",
+    "PomodoroTimer",
     "RuleConfig",
     "RuleStatus",
     "SessionCalibrator",
     "WebcamAppSession",
     "compute_causal_temporal_vector_from_seq",
     "pad_seq_left_replicate",
+    "recommend_break",
 ]

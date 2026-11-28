@@ -132,6 +132,7 @@ class HUDRenderer:
         muted: bool,
         frame_count: int = 0,
         face_landmarks: Optional[Sequence[Any]] = None,
+        pomodoro_lines: Optional[Sequence[str]] = None,
     ) -> np.ndarray:
         """Ve toan bo HUD len ban sao khung hinh va tra ve anh ket qua."""
         canvas = frame_bgr.copy()
@@ -281,9 +282,112 @@ class HUDRenderer:
             if pfill > 0:
                 cv2.rectangle(canvas, (bx1 + 14, by1 + 38), (bx1 + 14 + pfill, by1 + 52), COLOR_CYAN, -1)
 
+        # 3b. HOP POMODORO THICH UNG (GOC TREN PHAI, CHI HIEN KHI DA BAT PHIM 'P')
+        if pomodoro_lines:
+            pomo_w = min(220 if compact else 255, max(175, w - 24))
+            px1 = max(10, w - pomo_w - 10)
+            py1 = top_h + 8
+            ph = 12 + 20 * len(pomodoro_lines)
+            _blend_rect(canvas, (px1, py1), (px1 + pomo_w, py1 + ph), COLOR_DARK, alpha=0.74)
+            if any("EARLY_BREAK" in ln for ln in pomodoro_lines):
+                cv2.rectangle(canvas, (px1, py1), (px1 + pomo_w, py1 + ph), COLOR_YELLOW, 2)
+            for idx_ln, ln in enumerate(pomodoro_lines):
+                ln_col = COLOR_YELLOW if "EARLY_BREAK" in ln else COLOR_CYAN if idx_ln == 0 else COLOR_WHITE
+                _put_text(canvas, ln, (px1 + 10, py1 + 20 + idx_ln * 20), txt_sm, ln_col, thickness=1)
+
         # 4. CHAN TRANG: Phim tat Demo
         _blend_rect(canvas, (0, h - foot_h), (w, h), COLOR_DARK, alpha=0.80)
-        hotkey_txt = "[C] Calib 3s | [M] Mute | [V] Swap v2b/v2c | [L] Landmarks | [R] Reset | [Q] Quit"
+        hotkey_txt = "[C]Calib [P]Pomodoro [M]Mute [V]Model [L]Lmk [R]Reset [Q]Quit"
         _put_text(canvas, hotkey_txt, (12, h - 9), 0.36 if compact else 0.43, COLOR_MUTED, thickness=1)
+
+        return canvas
+
+    def render_clean(
+        self,
+        frame_bgr: np.ndarray,
+        decision: HybridDecision,
+        calib_status: CalibrationStatus,
+        frame_count: int = 0,
+        face_landmarks: Optional[Sequence[Any]] = None,
+    ) -> np.ndarray:
+        """
+        Ve khung hinh sach (100% khong che mat nguoi dung cho Web Live Stream):
+        - Chi ve diem moc mat/moi neu self.show_landmarks=True.
+        - Vien mong sat mep ngoai cung theo mau trang thai Xanh/Vang/Do.
+        - Chi hien thanh manh sat day khi dang hieu chuan 3 giay.
+        """
+        canvas = frame_bgr.copy()
+        h, w = canvas.shape[:2]
+
+        if self.show_landmarks:
+            self._draw_landmarks(canvas, face_landmarks)
+
+        accent = LEVEL_COLORS.get(decision.final_level, COLOR_GREEN)
+        if decision.final_level == 2:
+            thickness = 4 if (frame_count % 12) < 6 else 2
+        elif decision.final_level == 1:
+            thickness = 3
+        else:
+            thickness = 2
+        cv2.rectangle(canvas, (1, 1), (w - 2, h - 2), accent, thickness)
+
+        rs = decision.rule_status
+        pill_text: Optional[str] = None
+        pill_accent = accent
+        if decision.final_level >= 1:
+            if "MICROSLEEP" in decision.reason:
+                pill_text = f"ALERT: EYES CLOSED ({rs.eye_closed_sec:.1f}s)"
+            elif "HEAD NOD" in decision.reason:
+                pill_text = f"ALERT: HEAD NOD ({rs.nod_sec:.1f}s)"
+            elif decision.final_level == 2:
+                pill_text = f"ALERT: DROWSY (S={decision.risk_score:.2f})"
+            elif "FACE LOST" in decision.reason:
+                pill_text = f"WARNING: LEFT DESK / NO FACE ({rs.face_lost_sec:.1f}s)"
+            elif "LOOKING AWAY" in decision.reason:
+                pill_text = f"WARNING: LOOKING AWAY ({max(rs.away_sec, rs.face_lost_sec):.1f}s)"
+            elif "YAWNING" in decision.reason:
+                pill_text = f"WARNING: YAWNING ({rs.yawn_sec:.1f}s)"
+            else:
+                pill_text = f"WARNING: LOW VIGILANT (S={decision.risk_score:.2f})"
+        elif rs.is_face_lost and rs.face_lost_sec >= 0.8:
+            pill_text = f"SEARCHING FACE ({rs.face_lost_sec:.1f}s)..."
+            pill_accent = COLOR_YELLOW
+
+        if pill_text:
+            font_scale = 0.44 if w < 720 else 0.50
+            clean_txt = _ascii_safe(pill_text)
+            (tw, th), _ = cv2.getTextSize(clean_txt, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
+            px1 = max(10, (w - (tw + 24)) // 2)
+            px2 = min(w - 10, px1 + tw + 24)
+            py1, py2 = 8, 38
+            _blend_rect(canvas, (px1, py1), (px2, py2), COLOR_DARK, alpha=0.84)
+            cv2.rectangle(canvas, (px1, py1), (px2, py2), pill_accent, 1)
+            _put_text(
+                canvas,
+                clean_txt,
+                (px1 + 12, py1 + (py2 - py1 + th) // 2 - 1),
+                font_scale,
+                pill_accent,
+                thickness=1,
+            )
+
+        if calib_status.state == "CALIBRATING":
+            bx1, by1, bx2, by2 = 12, max(8, h - 42), max(40, w - 12), h - 8
+            _blend_rect(canvas, (bx1, by1), (bx2, by2), (24, 38, 56), alpha=0.85)
+            cv2.rectangle(canvas, (bx1, by1), (bx2, by2), COLOR_CYAN, 1)
+            pct = int(round(calib_status.progress * 100))
+            _put_text(
+                canvas,
+                f"CALIBRATING 3s: Look straight & open eyes ({pct}%)",
+                (bx1 + 10, by1 + 16),
+                0.42 if w < 720 else 0.48,
+                COLOR_WHITE,
+                thickness=1,
+            )
+            pbar_w = max(40, (bx2 - bx1) - 20)
+            cv2.rectangle(canvas, (bx1 + 10, by1 + 22), (bx1 + 10 + pbar_w, by1 + 29), (55, 65, 80), -1)
+            pfill = int(round(calib_status.progress * pbar_w))
+            if pfill > 0:
+                cv2.rectangle(canvas, (bx1 + 10, by1 + 22), (bx1 + 10 + pfill, by1 + 29), COLOR_CYAN, -1)
 
         return canvas

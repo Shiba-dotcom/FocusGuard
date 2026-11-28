@@ -39,6 +39,7 @@ from src.app.audio_alert import AsyncAudioAlerter
 from src.app.calibrator import SessionCalibrator
 from src.app.hud_renderer import HUDRenderer
 from src.app.model_loader import CausalHistoryManager, CausalTemporalModelEngine, ModelPrediction
+from src.app.pomodoro import PomodoroTimer, recommend_break
 from src.app.rule_engine import GeometricRuleEngine, HybridDecision, RuleConfig
 from src.core.feature_extractor import (
     DEFAULT_WINDOW_SIZE_SEC,
@@ -154,6 +155,10 @@ class WebcamAppSession:
         muted: bool = False,
         show_landmarks: bool = False,
         dry_run_audio: bool = False,
+        api_url: Optional[str] = None,
+        pomodoro_work_min: float = 25.0,
+        pomodoro_break_min: float = 5.0,
+        pomodoro_autostart: bool = False,
     ) -> None:
         self.engine = CausalTemporalModelEngine(model_dir=model_dir, ema_alpha_override=ema_alpha_override)
         self.history = CausalHistoryManager(self.engine.temporal_config, window_size_sec=DEFAULT_WINDOW_SIZE_SEC)
@@ -166,6 +171,21 @@ class WebcamAppSession:
         self.ema_alpha_override = ema_alpha_override
         self.ml_interval_sec = float(max(0.2, ml_interval_sec))
         self.max_side = int(max_side)
+
+        self.api_url: Optional[str] = api_url.strip().rstrip("/") if api_url and api_url.strip() else None
+        self._http_session: Any = None
+        self._api_warned: bool = False
+        self.api_calls: int = 0
+        self.api_failures: int = 0
+
+        self.pomodoro_work_min: float = float(max(0.5, pomodoro_work_min))
+        self.pomodoro_break_min: float = float(max(0.25, pomodoro_break_min))
+        self.pomodoro = PomodoroTimer(
+            work_sec=self.pomodoro_work_min * 60.0,
+            break_sec=self.pomodoro_break_min * 60.0,
+        )
+        self.pomodoro_autostart: bool = bool(pomodoro_autostart)
+        self._last_pomo_action: str = "CONTINUE"
 
         self.v2b_dir = DEFAULT_V2B_DIR
         self.v2c_dir = DEFAULT_V2C_DIR
@@ -211,6 +231,54 @@ class WebcamAppSession:
             self.last_ml_infer_ts = None
         return self.engine.model_tag
 
+    def _predict_via_api(self, seq_2d: np.ndarray, is_warm: bool) -> ModelPrediction:
+        """Goi POST /predict/sample toi FastAPI; tu dong fallback sang model local neu API loi/timeout."""
+        assert self.api_url is not None
+        try:
+            if self._http_session is None:
+                import requests
+
+                self._http_session = requests.Session()
+
+            base_cols = self.history.base_features
+            rows = [
+                {col: float(row[idx]) for idx, col in enumerate(base_cols)}
+                for row in seq_2d
+            ]
+            payload = {
+                "sample": rows[-1],
+                "history": rows[:-1],
+                "model_version": self.engine.model_tag,
+            }
+            t0 = time.perf_counter()
+            resp = self._http_session.post(
+                f"{self.api_url}/predict/sample",
+                json=payload,
+                timeout=(0.5, 1.5),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            roundtrip_ms = (time.perf_counter() - t0) * 1000.0
+            self.api_calls += 1
+            return self.engine.finalize_prediction(
+                raw_probs=np.asarray(data["raw_probabilities"], dtype=np.float64),
+                raw_risk=float(data["raw_risk_score"]),
+                history_len=int(seq_2d.shape[0]),
+                update_ema=True,
+                is_warmed_up=is_warm,
+                infer_ms=roundtrip_ms,
+            )
+        except Exception as exc:
+            self.api_failures += 1
+            if not self._api_warned:
+                print(f"[WARN] Khong goi duoc API {self.api_url} ({exc}); tu dong fallback sang model local.")
+                self._api_warned = True
+            return self.engine.predict_sequence(
+                seq_2d,
+                update_ema=True,
+                is_warmed_up=is_warm,
+            )
+
     def _create_landmarker(self) -> Any:
         base_options = mp_python.BaseOptions(
             model_asset_path=str(self.face_model_path),
@@ -246,6 +314,8 @@ class WebcamAppSession:
 
         writer: Optional[cv2.VideoWriter] = None
         wall_start = time.perf_counter()
+        if self.pomodoro_autostart and not self.pomodoro.started:
+            self.pomodoro.toggle(wall_start)
         last_ts_ms = -1
         frame_idx = 0
         valid_face_frames = 0
@@ -350,11 +420,15 @@ class WebcamAppSession:
                                 session_elapsed_sec=session_elapsed,
                                 valid_window=True,
                             )
-                            self.last_ml_pred = self.engine.predict_sequence(
-                                seq_2d,
-                                update_ema=True,
-                                is_warmed_up=bool(self.history.anchor_count >= 3),
-                            )
+                            warm_now = bool(self.history.anchor_count >= 3)
+                            if self.api_url:
+                                self.last_ml_pred = self._predict_via_api(seq_2d, is_warm=warm_now)
+                            else:
+                                self.last_ml_pred = self.engine.predict_sequence(
+                                    seq_2d,
+                                    update_ema=True,
+                                    is_warmed_up=warm_now,
+                                )
                             ml_infer_count += 1
                         elif self.last_ml_pred is not None:
                             self.last_ml_pred = self.engine.hold_last(
@@ -372,8 +446,35 @@ class WebcamAppSession:
                     level_counts[decision.final_level] += 1
                     max_risk_seen = max(max_risk_seen, decision.risk_score)
 
+                    self.pomodoro.update(now_wall)
+                    if need_ml:
+                        el_work_min = self.pomodoro.elapsed_work_sec(now_wall) / 60.0
+                        pomo_rec = recommend_break(
+                            risk_score=decision.risk_score,
+                            predicted_class=decision.final_level,
+                            elapsed_study_min=el_work_min,
+                            planned_work_min=self.pomodoro_work_min,
+                            rule_alert=(decision.rule_level == 2),
+                        )
+                        self._last_pomo_action = str(pomo_rec["action"])
+
+                    pomo_lines = None
+                    if self.pomodoro.started:
+                        rem_s = int(round(self.pomodoro.remaining(now_wall)))
+                        pm, ps = divmod(rem_s, 60)
+                        ph_name = "WORK" if self.pomodoro.phase == "work" else "BREAK"
+                        p_state = "" if self.pomodoro.running else " (PAUSED)"
+                        pomo_lines = [
+                            f"POMO {ph_name} {pm:02d}:{ps:02d}{p_state}",
+                            f"Done: {self.pomodoro.completed} | AI: {self._last_pomo_action}",
+                        ]
+
                     if decision.should_trigger_audio:
                         self.alerter.trigger(now_ts=ts_sec if not is_webcam else None)
+                    elif decision.rule_level == 1 and (
+                        "FACE LOST" in decision.reason or "LOOKING AWAY" in decision.reason
+                    ):
+                        self.alerter.trigger_attention(now_ts=ts_sec if not is_webcam else None)
 
                     wall_dt = max(now_wall - last_wall_tick, 1e-4)
                     last_wall_tick = now_wall
@@ -401,6 +502,7 @@ class WebcamAppSession:
                         muted=self.alerter.muted,
                         frame_count=frame_idx,
                         face_landmarks=face_lms,
+                        pomodoro_lines=pomo_lines,
                     )
 
                     if save_video is not None:
@@ -417,6 +519,8 @@ class WebcamAppSession:
                             break
                         elif key in (ord("c"), ord("C")):
                             self.calibrator.start(ts_sec)
+                        elif key in (ord("p"), ord("P")):
+                            self.pomodoro.toggle(now_wall)
                         elif key in (ord("m"), ord("M")):
                             self.alerter.toggle_mute()
                         elif key in (ord("v"), ord("V")):
@@ -433,6 +537,12 @@ class WebcamAppSession:
                 writer.release()
             if not headless:
                 cv2.destroyAllWindows()
+            if self._http_session is not None:
+                try:
+                    self._http_session.close()
+                except Exception:
+                    pass
+                self._http_session = None
             self.alerter.close()
 
         total_wall = max(time.perf_counter() - wall_start, 1e-4)
@@ -455,6 +565,10 @@ class WebcamAppSession:
             "max_risk_score": float(max_risk_seen),
             "final_level": int(self.last_decision.final_level) if self.last_decision else 0,
             "level_counts": level_counts,
+            "api_url": self.api_url,
+            "api_calls": int(self.api_calls),
+            "api_failures": int(self.api_failures),
+            "pomodoro_completed": int(self.pomodoro.completed),
             "wall_elapsed_sec": float(total_wall),
             "throughput_fps": float(frame_idx / total_wall),
         }
@@ -491,6 +605,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-seconds", type=float, default=None, help="Dung sau N giay (tuy chon cho test)")
     parser.add_argument("--save-video", type=str, default=None, help="Luu video HUD dau ra (.mp4)")
     parser.add_argument("--export-json", type=str, default=None, help="Xuat bao cao tong ket phien ra JSON")
+    parser.add_argument("--api-url", type=str, default=None, help="URL FastAPI Backend (vd: http://127.0.0.1:8000); mac dinh None chay offline local")
+    parser.add_argument("--pomodoro-work", type=float, default=25.0, help="Thoi luong phien hoc Pomodoro (phut, mac dinh 25)")
+    parser.add_argument("--pomodoro-break", type=float, default=5.0, help="Thoi luong phien nghi Pomodoro (phut, mac dinh 5)")
+    parser.add_argument("--pomodoro", action="store_true", help="Tu dong bat dong ho Pomodoro ngay khi mo phien")
     return parser
 
 
@@ -517,6 +635,10 @@ def main(argv: Optional[list[str]] = None) -> None:
         muted=args.mute,
         show_landmarks=args.landmarks,
         dry_run_audio=args.headless,
+        api_url=args.api_url,
+        pomodoro_work_min=args.pomodoro_work,
+        pomodoro_break_min=args.pomodoro_break,
+        pomodoro_autostart=args.pomodoro,
     )
     summary = session.run(
         source=args.source,

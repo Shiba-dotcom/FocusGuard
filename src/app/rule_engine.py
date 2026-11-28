@@ -109,8 +109,9 @@ class GeometricRuleEngine:
         self._eye_timer = _GraceTimer(self.cfg.glitch_grace_sec)
         self._nod_timer = _GraceTimer(self.cfg.glitch_grace_sec)
         self._yawn_timer = _GraceTimer(self.cfg.glitch_grace_sec)
-        self._away_timer = _GraceTimer(0.0)
-        self._lost_timer = _GraceTimer(0.0)
+        self._away_timer = _GraceTimer(0.25)
+        self._lost_timer = _GraceTimer(0.25)
+        self._distraction_timer = _GraceTimer(0.25)
         self._is_eye_closed_hyst: bool = False
         self._ml_red_sustain_sec: float = 0.0
 
@@ -121,6 +122,7 @@ class GeometricRuleEngine:
         self._yawn_timer.reset()
         self._away_timer.reset()
         self._lost_timer.reset()
+        self._distraction_timer.reset()
         self._is_eye_closed_hyst = False
         self._ml_red_sustain_sec = 0.0
 
@@ -130,23 +132,31 @@ class GeometricRuleEngine:
 
         if not rule_frame.valid:
             lost_d = self._lost_timer.update(True, dt)
-            # Khi mat dau mat keo dai hon dung sai, reset cac bo dem mat/ngap/guc de tranh cong don sai.
+            dist_d = self._distraction_timer.update(True, dt)
+            # Khi mat dau mat, giam dan cac bo dem theo dung sai grace thay vi xoa cung away_timer.
             self._eye_timer.update(False, dt)
             self._nod_timer.update(False, dt)
             self._yawn_timer.update(False, dt)
-            self._away_timer.reset()
+            away_d = self._away_timer.update(False, dt)
             if lost_d > self.cfg.glitch_grace_sec:
                 self._is_eye_closed_hyst = False
 
-            rule_lvl = 1 if lost_d > self.cfg.face_lost_sec else 0
-            reason = f"FACE LOST > {self.cfg.face_lost_sec:.1f}s" if rule_lvl == 1 else "SEARCHING FACE"
+            if lost_d > self.cfg.face_lost_sec:
+                rule_lvl = 1
+                reason = f"FACE LOST > {self.cfg.face_lost_sec:.1f}s"
+            elif dist_d > self.cfg.away_sec:
+                rule_lvl = 1
+                reason = f"FACE LOST ({dist_d:.1f}s)"
+            else:
+                rule_lvl = 0
+                reason = "SEARCHING FACE"
             return RuleStatus(
                 rule_level=rule_lvl,
                 reason=reason,
                 eye_closed_sec=self._eye_timer.duration,
                 nod_sec=self._nod_timer.duration,
                 yawn_sec=self._yawn_timer.duration,
-                away_sec=0.0,
+                away_sec=away_d,
                 face_lost_sec=lost_d,
                 is_eye_closed=False,
                 is_nodding=False,
@@ -155,7 +165,7 @@ class GeometricRuleEngine:
                 is_face_lost=True,
             )
 
-        self._lost_timer.reset()
+        self._lost_timer.update(False, dt)
 
         # R1: Nham mat co tre Hysteresis (nham < 0.21 hoac blink > 0.55; mo >= 0.23 va blink <= 0.45)
         cond_close = (rule_frame.ear < self.cfg.ear_closed_threshold) or (
@@ -183,6 +193,7 @@ class GeometricRuleEngine:
         # R4: Quay dau ngang hoac ngua dau len qua muc
         is_away = (abs(rule_frame.yaw) > self.cfg.away_yaw_deg) or (rule_frame.pitch > self.cfg.away_pitch_up_deg)
         away_d = self._away_timer.update(is_away, dt)
+        dist_d = self._distraction_timer.update(is_away, dt)
 
         reasons = []
         rule_lvl = 0
@@ -195,9 +206,9 @@ class GeometricRuleEngine:
         if yawn_d > self.cfg.yawn_sec:
             rule_lvl = max(rule_lvl, 1)
             reasons.append(f"YAWNING {yawn_d:.1f}s")
-        if away_d > self.cfg.away_sec:
+        if away_d > self.cfg.away_sec or (is_away and dist_d > self.cfg.away_sec):
             rule_lvl = max(rule_lvl, 1)
-            reasons.append(f"LOOKING AWAY {away_d:.1f}s")
+            reasons.append(f"LOOKING AWAY {max(away_d, dist_d):.1f}s")
 
         reason_str = " + ".join(reasons) if reasons else "OK"
         return RuleStatus(

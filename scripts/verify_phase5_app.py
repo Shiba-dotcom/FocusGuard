@@ -212,13 +212,37 @@ def test_3_calibrator_rules_audio_and_cli_flags() -> None:
         st_lost = re.update_frame(FrameFeatures(timestamp_sec=i * 0.1, valid=False), dt_sec=0.1)
     assert st_lost.rule_level == 1 and "FACE LOST" in st_lost.reason
 
-    # Audio Cooldown 5.0s & Mute
-    aud = AsyncAudioAlerter(cooldown_sec=5.0, muted=False, dry_run=True)
+    # R4 jitter & transition: quay mat +-32 deg xen ke rot mat ngan + chuyen sang FACE LOST
+    re.reset()
+    for i in range(25):
+        is_drop = i in (5, 12, 13, 19)
+        yaw_val = 32.0 if i % 2 == 0 else -32.0
+        st_away = re.update_frame(
+            FrameFeatures(timestamp_sec=i * 0.1, valid=(not is_drop), ear=0.28, yaw=yaw_val),
+            dt_sec=0.1,
+        )
+    assert st_away.rule_level == 1 and "LOOKING AWAY" in st_away.reason
+    st_to_lost = re.update_frame(FrameFeatures(timestamp_sec=2.5, valid=False), dt_sec=0.1)
+    assert st_to_lost.rule_level == 1 and "FACE LOST" in st_to_lost.reason
+
+    # Audio Cooldown 5.0s, Attention Reminder (R4) & Mute
+    from src.app.audio_alert import build_attention_reminder_wav
+    import io as _io_aud, wave as _wave_aud
+    att_wav = build_attention_reminder_wav()
+    with _wave_aud.open(_io_aud.BytesIO(att_wav), "rb") as wf_att:
+        att_dur = wf_att.getnframes() / float(wf_att.getframerate())
+    assert 0.40 <= att_dur <= 0.60, f"Attention WAV duration unexpected: {att_dur:.2f}s"
+
+    aud = AsyncAudioAlerter(cooldown_sec=5.0, muted=False, dry_run=True, attention_cooldown_sec=6.0)
     assert aud.trigger(now_ts=10.0) is True
     assert aud.trigger(now_ts=12.0) is False
     assert aud.trigger(now_ts=15.1) is True
+    assert aud.trigger_attention(now_ts=10.0) is True
+    assert aud.trigger_attention(now_ts=12.0) is False
+    assert aud.trigger_attention(now_ts=16.5) is True
     assert aud.toggle_mute() is True
     assert aud.trigger(now_ts=25.0) is False
+    assert aud.trigger_attention(now_ts=25.0) is False
     aud.close()
     print("  [PASS] Calibration, R1..R4, --yawn-mar override, Audio cooldown & Mirror passed.")
 

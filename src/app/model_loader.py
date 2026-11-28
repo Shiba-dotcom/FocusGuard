@@ -414,6 +414,64 @@ class CausalTemporalModelEngine:
         raw_risk = float(np.clip(risk_sum / n_folds, 0.0, 2.0))
         return raw_probs, raw_risk
 
+    def finalize_prediction(
+        self,
+        raw_probs: np.ndarray,
+        raw_risk: float,
+        history_len: int,
+        update_ema: bool = True,
+        is_warmed_up: Optional[bool] = None,
+        infer_ms: float = 0.0,
+    ) -> ModelPrediction:
+        """
+        Ap dung bo loc EMA chuan theo tung loai model (v2b/v2c) tu (raw_probs, raw_risk)
+        va tra ve ModelPrediction (dung chung cho ca local inference va API client).
+        """
+        raw_p = np.asarray(raw_probs, dtype=np.float64).reshape(-1)
+        raw_r = float(raw_risk)
+        hist_len = int(history_len)
+        hist_maxlen = int(self.temporal_config["deque_maxlen"])
+        warm_flag = bool(hist_len >= 3) if is_warmed_up is None else bool(is_warmed_up)
+
+        if self.model_tag == "v2b" and self.formulation == "multiclass":
+            # Step 04b: EMA truc tiep tren vector xac suat [P0, P1, P2] (alpha = 0.55)
+            if update_ema or self._ema_probs is None:
+                if self._ema_probs is None:
+                    self._ema_probs = raw_p.copy()
+                else:
+                    self._ema_probs = self.ema_alpha * raw_p + (1.0 - self.ema_alpha) * self._ema_probs
+                self._ema_probs = self._ema_probs / max(float(self._ema_probs.sum()), 1e-12)
+            probs_out = self._ema_probs.copy()
+            risk_out = float(np.clip(probs_out[1] + 2.0 * probs_out[2], 0.0, 2.0))
+            ml_cls = int(np.argmax(probs_out))
+        else:
+            # Step 04c (hoac ordinal_2stage): EMA truc tiep tren mean_risk S (alpha = 0.45) roi cat nguong
+            if update_ema or self._ema_risk is None:
+                if self._ema_risk is None:
+                    self._ema_risk = float(raw_r)
+                else:
+                    self._ema_risk = float(self.ema_alpha * raw_r + (1.0 - self.ema_alpha) * self._ema_risk)
+            risk_out = float(np.clip(self._ema_risk, 0.0, 2.0))
+            t1, t2 = self.thresholds
+            ml_cls = 2 if risk_out >= t2 else (1 if risk_out >= t1 else 0)
+            probs_out = _risk_to_display_probs(risk_out)
+
+        pred = ModelPrediction(
+            ml_class=ml_cls,
+            probs=probs_out,
+            raw_probs=raw_p,
+            risk_score=risk_out,
+            raw_risk_score=raw_r,
+            thresholds=self.thresholds,
+            infer_ms=float(infer_ms),
+            history_len=hist_len,
+            history_maxlen=hist_maxlen,
+            is_warmed_up=warm_flag,
+            model_tag=self.model_tag,
+        )
+        self._last_pred = pred
+        return pred
+
     def predict_sequence(
         self,
         seq_2d: np.ndarray,
@@ -426,49 +484,14 @@ class CausalTemporalModelEngine:
         t0 = time.perf_counter()
         raw_probs, raw_risk = self._infer_raw(seq_2d)
         infer_ms = (time.perf_counter() - t0) * 1000.0
-
-        hist_len = int(seq_2d.shape[0])
-        hist_maxlen = int(self.temporal_config["deque_maxlen"])
-        warm_flag = bool(hist_len >= 3) if is_warmed_up is None else bool(is_warmed_up)
-
-        if self.model_tag == "v2b" and self.formulation == "multiclass":
-            # Step 04b: EMA truc tiep tren vector xac suat [P0, P1, P2] (alpha = 0.55)
-            if update_ema or self._ema_probs is None:
-                if self._ema_probs is None:
-                    self._ema_probs = raw_probs.copy()
-                else:
-                    self._ema_probs = self.ema_alpha * raw_probs + (1.0 - self.ema_alpha) * self._ema_probs
-                self._ema_probs = self._ema_probs / max(float(self._ema_probs.sum()), 1e-12)
-            probs_out = self._ema_probs.copy()
-            risk_out = float(np.clip(probs_out[1] + 2.0 * probs_out[2], 0.0, 2.0))
-            ml_cls = int(np.argmax(probs_out))
-        else:
-            # Step 04c (hoac ordinal_2stage): EMA truc tiep tren mean_risk S (alpha = 0.45) roi cat nguong
-            if update_ema or self._ema_risk is None:
-                if self._ema_risk is None:
-                    self._ema_risk = float(raw_risk)
-                else:
-                    self._ema_risk = float(self.ema_alpha * raw_risk + (1.0 - self.ema_alpha) * self._ema_risk)
-            risk_out = float(np.clip(self._ema_risk, 0.0, 2.0))
-            t1, t2 = self.thresholds
-            ml_cls = 2 if risk_out >= t2 else (1 if risk_out >= t1 else 0)
-            probs_out = _risk_to_display_probs(risk_out)
-
-        pred = ModelPrediction(
-            ml_class=ml_cls,
-            probs=probs_out,
+        return self.finalize_prediction(
             raw_probs=raw_probs,
-            risk_score=risk_out,
-            raw_risk_score=raw_risk,
-            thresholds=self.thresholds,
-            infer_ms=float(infer_ms),
-            history_len=hist_len,
-            history_maxlen=hist_maxlen,
-            is_warmed_up=warm_flag,
-            model_tag=self.model_tag,
+            raw_risk=raw_risk,
+            history_len=int(seq_2d.shape[0]),
+            update_ema=update_ema,
+            is_warmed_up=is_warmed_up,
+            infer_ms=infer_ms,
         )
-        self._last_pred = pred
-        return pred
 
     def hold_last(self, history_len: int = 1, is_warmed_up: bool = False) -> Optional[ModelPrediction]:
         """Dong bang ket qua ML gan nhat khi Gatekeeper (valid_frame_ratio < 0.50) khong dat."""
